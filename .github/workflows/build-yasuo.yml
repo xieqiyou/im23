@@ -7,7 +7,7 @@ env:
   REPO_URL: https://github.com/LiBwrt/openwrt-6.x.git
   REPO_BRANCH: main-nss
   CONFIG_FILE: config
-  FEEDS_CONF: feeds.conf.default
+  FEEDS_CONF: feeds.conf
   DIY_SCRIPT1: diy-part1.sh
   DIY_SCRIPT2: diy-part2.sh
   CLASH_KERNEL: amd64
@@ -91,7 +91,7 @@ jobs:
 
     - name: Install Feeds
       run: |
-        [ -e $FEEDS_CONF ] && cp $FEEDS_CONF $OPENWRT_PATH/feeds.conf.default
+        [ -e $FEEDS_CONF ] && cp $FEEDS_CONF $OPENWRT_PATH/feeds.conf
         chmod +x $DIY_SCRIPT1 $DIY_SCRIPT2
         cd $OPENWRT_PATH
         $GITHUB_WORKSPACE/$DIY_SCRIPT1
