@@ -178,44 +178,94 @@ jobs:
           key: cargo-${{ matrix.TARGET }}-${{ hashFiles('src/Cargo.lock') }}
           restore-keys: cargo-${{ matrix.TARGET }}-
 
+      # -----------------------------------------------------------------------
+      # 交叉工具链：下载 + 校验 + 导出路径变量，全部放在同一个 step 里。
+      # 之前拆成两步时，case 里临时赋的 $URL 到下一个 step 就丢了，
+      # 生成的 config.toml 变成 -L /opt/musl_gcc/-cross//lib（空路径），
+      # 链接时自然找不到 crt1.o。现在统一写进 $GITHUB_ENV。
+      # -----------------------------------------------------------------------
       - name: Install and configure dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler clang llvm musl-tools libc6-dev \
-                                  libboost-all-dev zip unzip wget perl
+          sudo apt-get install -y protobuf-compiler clang llvm musl-tools \
+                                  libc6-dev zip unzip wget perl binutils file
 
-          # 交叉工具链（musl.cc 的预编译包，由 vnt 官方镜像转发）
-          case $TARGET in
-            mipsel-unknown-linux-musl)
-              MUSL_URI=mipsel-linux-muslsf-cross
-              URL=mipsel-linux-muslsf
-              ;;
-            mips-unknown-linux-musl)
-              MUSL_URI=mips-linux-muslsf-cross
-              URL=mips-linux-muslsf
-              ;;
-            aarch64-unknown-linux-musl)
-              MUSL_URI=aarch64-linux-musl-cross
-              ;;
-            armv7-unknown-linux-musleabihf)
-              MUSL_URI=armv7l-linux-musleabihf-cross
-              ;;
-            arm-unknown-linux-musleabihf)
-              MUSL_URI=arm-linux-musleabihf-cross
-              ;;
+          MUSL_URI=""
+          MUSL_TRIPLE=""
+          case "$TARGET" in
+            mipsel-unknown-linux-musl)      MUSL_URI=mipsel-linux-muslsf-cross;        MUSL_TRIPLE=mipsel-linux-muslsf ;;
+            mips-unknown-linux-musl)        MUSL_URI=mips-linux-muslsf-cross;          MUSL_TRIPLE=mips-linux-muslsf ;;
+            aarch64-unknown-linux-musl)     MUSL_URI=aarch64-linux-musl-cross;         MUSL_TRIPLE=aarch64-linux-musl ;;
+            armv7-unknown-linux-musleabihf) MUSL_URI=armv7l-linux-musleabihf-cross;   MUSL_TRIPLE=armv7l-linux-musleabihf ;;
+            arm-unknown-linux-musleabihf)   MUSL_URI=arm-linux-musleabihf-cross;       MUSL_TRIPLE=arm-linux-musleabihf ;;
           esac
 
           if [ -n "$MUSL_URI" ]; then
             sudo mkdir -p /opt/musl_gcc
-            sudo chown -R $USER:$GROUPS /opt/musl_gcc
-            wget -c -q "https://github.com/rustp2p/musl-cross/releases/download/0.0.1/$MUSL_URI.tgz" -P /opt/musl_gcc/
-            tar zxf "/opt/musl_gcc/$MUSL_URI.tgz" -C /opt/musl_gcc/
-            sudo ln -sf /opt/musl_gcc/$MUSL_URI/bin/*gcc /usr/bin/
+            sudo chown -R "$USER" /opt/musl_gcc
+            wget -c -q "https://github.com/rustp2p/musl-cross/releases/download/0.0.1/${MUSL_URI}.tgz" -P /opt/musl_gcc/
+            tar zxf "/opt/musl_gcc/${MUSL_URI}.tgz" -C /opt/musl_gcc/
+
+            TC=/opt/musl_gcc/${MUSL_URI}
+            CRT_LIB=$TC/${MUSL_TRIPLE}/lib
+            GCC_LIB=$(ls -d $TC/lib/gcc/${MUSL_TRIPLE}/*/ 2>/dev/null | head -1)
+            GCC_LIB=${GCC_LIB%/}
+
+            # 这套 gcc 把 crt*.o 当裸文件名丢给 ld，先确认文件真实存在，
+            # 缺了就直接报明确错误，不再让链接器吐 crt1.o 找不到
+            MISSING=0
+            for f in "$CRT_LIB/crt1.o" "$CRT_LIB/crti.o" "$CRT_LIB/crtn.o" "$GCC_LIB/crtbegin.o"; do
+              if [ ! -f "$f" ]; then echo "::error::交叉工具链缺文件: $f"; MISSING=1; fi
+            done
+            if [ "$MISSING" != "0" ]; then
+              echo "=== $TC 目录结构（前 60 行）"
+              find "$TC" -name 'crt*.o' -o -name 'libc.a' | head -30
+              ls -l "$CRT_LIB" | head -20
+              exit 1
+            fi
+            echo "工具链自检通过: $CRT_LIB / $GCC_LIB"
+
+            # 把工具链 bin 加进 PATH（ring 等 C 依赖会按 ${triple}-gcc 猜编译器名）。
+            # 不用软链到 /usr/bin：gcc 靠 argv[0] 定位自带的 cc1/sysroot，软链容易找错前缀。
+            echo "$TC/bin" >> $GITHUB_PATH
+
+            # ---- musl.cc 工具链的 crt 问题 ----
+            # rustc 会把 crt1.o / crti.o / crtbegin.o 当“裸文件名”交给 ld，
+            # 而 ld 只对 -l 使用 -L 搜索路径，对裸文件名只按当前目录找，
+            # 所以报 "cannot find crt1.o"（实测 -L / -B / LIBRARY_PATH 全都不管用，
+            # 只有绝对路径可行）。因此在真 gcc 前面垫一层包装，把裸 crt 名改成绝对路径。
+            LINKER_WRAPPER=$HOME/fixcrt-gcc
+            {
+              echo '#!/usr/bin/env bash'
+              echo "CRT_LIB=$CRT_LIB"
+              echo "GCC_LIB=$GCC_LIB"
+              echo "REAL_GCC=$TC/bin/${MUSL_TRIPLE}-gcc"
+              echo 'out=()'
+              echo 'for a in "$@"; do'
+              echo '  case "$a" in -*) out+=("$a"); continue ;; esac'
+              echo '  if [[ $a == crt*.o ]]; then'
+              echo '    if [ -f "$CRT_LIB/$a" ]; then out+=("$CRT_LIB/$a"); continue; fi'
+              echo '    if [ -f "$GCC_LIB/$a" ]; then out+=("$GCC_LIB/$a"); continue; fi'
+              echo '  fi'
+              echo '  out+=("$a")'
+              echo 'done'
+              echo 'exec "$REAL_GCC" "${out[@]}"'
+            } > "$LINKER_WRAPPER"
+            chmod +x "$LINKER_WRAPPER"
+            echo "验证 linker 包装: $("$LINKER_WRAPPER" --version 2>&1 | head -1)"
+
+            echo "MUSL_URI=$MUSL_URI"             >> $GITHUB_ENV
+            echo "MUSL_TRIPLE=$MUSL_TRIPLE"       >> $GITHUB_ENV
+            echo "CRT_LIB=$CRT_LIB"               >> $GITHUB_ENV
+            echo "GCC_LIB=$GCC_LIB"               >> $GITHUB_ENV
+            echo "LINKER_WRAPPER=$LINKER_WRAPPER" >> $GITHUB_ENV
           fi
 
-          # mips 是 tier-3 目标：没有预编译 std，只能 nightly + build-std，并补齐 libunwind
-          if [[ $TARGET =~ ^mips.*$ ]]; then            cd /opt/musl_gcc/${URL}-cross/lib/gcc/${URL}/11.2.1
-            cp libgcc_eh.a libunwind.a
+          # mips / mipsel 走 nightly + build-std，需要 rust-src；并补齐 libunwind
+          if [[ $TARGET =~ ^mips.*$ ]]; then
+            if [ -f "$GCC_LIB/libgcc_eh.a" ]; then
+              cp -f "$GCC_LIB/libgcc_eh.a" "$GCC_LIB/libunwind.a"
+            fi
             rustup toolchain install nightly-x86_64-unknown-linux-gnu
             rustup component add rust-src --toolchain nightly-x86_64-unknown-linux-gnu
             RUST_LIB_SRC=$HOME/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/
@@ -231,52 +281,72 @@ jobs:
 
       - name: Select C compiler
         run: |
-          # 静态 musl 目标用 musl-gcc 编 C 依赖（ring 等），避免把 glibc 的头文件掺进来
-          if [ "$TARGET" = "x86_64-unknown-linux-musl" ]; then
-            echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> $GITHUB_ENV
-          fi
+          # 静态 musl 目标用 musl-gcc / 交叉 gcc 编 C 依赖（ring 等），
+          # 避免把宿主 glibc 的头文件掺进来
+          case "$TARGET" in
+            x86_64-unknown-linux-musl)
+              echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> $GITHUB_ENV
+              echo "AR_x86_64_unknown_linux_musl=ar" >> $GITHUB_ENV
+              ;;
+            mips-unknown-linux-musl)
+              echo "CC_mips_unknown_linux_musl=${MUSL_TRIPLE}-gcc" >> $GITHUB_ENV
+              ;;
+            mipsel-unknown-linux-musl)
+              echo "CC_mipsel_unknown_linux_musl=${MUSL_TRIPLE}-gcc" >> $GITHUB_ENV
+              ;;
+            aarch64-unknown-linux-musl)
+              echo "CC_aarch64_unknown_linux_musl=${MUSL_TRIPLE}-gcc" >> $GITHUB_ENV
+              ;;
+          esac
 
+      # -----------------------------------------------------------------------
+      # 按目标生成 cargo 配置（只写当前目标的一段，避免路径变量互相干扰）
+      # -----------------------------------------------------------------------
       - name: Write cargo config (核心：x86_64 钉死 SSE2)
         run: |
           mkdir -p ~/.cargo
-          cat >> ~/.cargo/config.toml <<EOF
-          [target.x86_64-unknown-linux-musl]
-          rustflags = ["-C", "target-cpu=x86-64", "-C", "target-feature=+crt-static,+sse2,-avx,-avx2,-fma,-bmi1,-bmi2", "-C", "strip=symbols"]
-          [target.aarch64-unknown-linux-musl]
-          linker = "aarch64-linux-musl-gcc"
-          rustflags = ["-C", "target-feature=+crt-static", "-C", "strip=symbols"]
-          [target.armv7-unknown-linux-musleabihf]
-          linker = "armv7l-linux-musleabihf-gcc"
-          rustflags = ["-C", "target-feature=+crt-static", "-C", "strip=symbols"]
-          [target.arm-unknown-linux-musleabihf]
-          linker = "arm-linux-musleabihf-gcc"
-          rustflags = ["-C", "target-feature=+crt-static", "-C", "strip=symbols"]
-          [target.mipsel-unknown-linux-musl]
-          linker = "mipsel-linux-muslsf-gcc"
-          rustflags = ["-C", "target-feature=+crt-static", "-C", "strip=symbols", "-C", "link-arg=-static",
-          "-C", "relocation-model=static", "-C", "link-arg=-no-pie", "--cfg", "compiler_builtins_no_debug",
-          "-L", "/opt/musl_gcc/${URL}-cross/${URL}/lib",
-          "-L", "/opt/musl_gcc/${URL}-cross/lib/gcc/${URL}/11.2.1"]
-          [target.mips-unknown-linux-musl]
-          linker = "mips-linux-muslsf-gcc"
-          rustflags = ["-C", "target-feature=+crt-static", "-C", "strip=symbols", "-C", "link-arg=-static",
-          "-C", "relocation-model=static", "-C", "link-arg=-no-pie", "--cfg", "compiler_builtins_no_debug",
-          "-L", "/opt/musl_gcc/${URL}-cross/${URL}/lib",
-          "-L", "/opt/musl_gcc/${URL}-cross/lib/gcc/${URL}/11.2.1"]
-          EOF
+          CFG=$HOME/.cargo/config.toml
+          : > "$CFG"
+          case "$TARGET" in
+            x86_64-unknown-linux-musl)
+              {
+                echo '[target.x86_64-unknown-linux-musl]'
+                echo 'rustflags = ["-C","target-cpu=x86-64","-C","target-feature=+crt-static,+sse2,-avx,-avx2,-fma,-bmi1,-bmi2","-C","strip=symbols"]'
+              } > "$CFG"
+              ;;
+            mips-unknown-linux-musl|mipsel-unknown-linux-musl)
+              {
+                echo "[target.${TARGET}]"
+                echo "linker = \"${LINKER_WRAPPER}\""
+                echo "rustflags = [\"-C\",\"target-feature=+crt-static\",\"-C\",\"strip=symbols\",\"-C\",\"link-arg=-static\",\"-C\",\"relocation-model=static\",\"-C\",\"link-arg=-no-pie\",\"--cfg\",\"compiler_builtins_no_debug\",\"-L\",\"${CRT_LIB}\",\"-L\",\"${GCC_LIB}\"]"
+              } > "$CFG"
+              ;;
+            aarch64-unknown-linux-musl|armv7-unknown-linux-musleabihf|arm-unknown-linux-musleabihf)
+              {
+                echo "[target.${TARGET}]"
+                echo "linker = \"${LINKER_WRAPPER}\""
+                echo 'rustflags = ["-C","target-feature=+crt-static","-C","strip=symbols"]'
+              } > "$CFG"
+              ;;
+          esac
+          echo "=== $CFG"
+          cat "$CFG"
 
       - name: Build VNT
         working-directory: src
         run: |
           set -e
           if [[ $TARGET =~ ^mips.*$ ]]; then
-            cargo +nightly build --release --verbose --target $TARGET -Z build-std=std,panic_abort --bin vnt2_web --features vnt-web
-            cargo +nightly build --release --verbose --target $TARGET -Z build-std=std,panic_abort --bin vnt2_cli --features vnt-ipc
-            cargo +nightly build --release --verbose --target $TARGET -Z build-std=std,panic_abort --bin vnt2_ctrl --features vnt-ipc
+            for spec in "vnt2_web:vnt-web" "vnt2_cli:vnt-ipc" "vnt2_ctrl:vnt-ipc"; do
+              BIN=${spec%%:*}; FEAT=${spec##*:}
+              cargo +nightly build --release --target $TARGET \
+                -Z build-std=std,panic_abort --bin $BIN --features $FEAT
+            done
           else
-            cargo build --release --verbose --target $TARGET --bin vnt2_web --features vnt-web
-            cargo build --release --verbose --target $TARGET --bin vnt2_cli --features vnt-ipc
-            cargo build --release --verbose --target $TARGET --bin vnt2_ctrl --features vnt-ipc
+            for spec in "vnt2_web:vnt-web" "vnt2_cli:vnt-ipc" "vnt2_ctrl:vnt-ipc"; do
+              BIN=${spec%%:*}; FEAT=${spec##*:}
+              cargo build --release --target $TARGET --bin $BIN --features $FEAT
+            done
           fi
           file ./target/$TARGET/release/vnt2_web || true
           ldd  ./target/$TARGET/release/vnt2_web || true
@@ -294,6 +364,11 @@ jobs:
             objdump -d $B | grep -cE 'vpxor +%xmm0,%xmm0,%xmm0' || true
           fi
 
+      # -----------------------------------------------------------------------
+      # 无 AVX 环境冒烟测试
+      # 注意：Ubuntu 24.04 起 qemu-user-static 变成虚拟包（apt 报
+      # "no installation candidate"），要装 qemu-user，可执行文件叫 qemu-x86_64。
+      # -----------------------------------------------------------------------
       - name: Smoke test on a CPU without AVX
         if: matrix.TARGET == 'x86_64-unknown-linux-musl'
         working-directory: src
@@ -301,26 +376,44 @@ jobs:
           # 2.0.12 官方包就是在这里翻的车：rustc 1.99.1 把证书生成那段代码编成了
           # vpxor/vmovdqu %ymm0（VEX 编码）且没有 CPUID 门控，无 AVX 的 CPU 直接 #UD。
           # 用 qemu 模拟 Nehalem（无 AVX/AVX2/BMI）跑真实启动路径，一旦再出现 SIGILL 就让构建失败。
-          sudo apt-get install -y qemu-user-static
+          sudo apt-get install -y qemu-user || sudo apt-get install -y qemu-user-binfmt
+
+          QEMU=""
+          for c in qemu-x86_64 qemu-x86_64-static; do
+            if command -v "$c" >/dev/null 2>&1; then QEMU=$c; break; fi
+          done
+          if [ -z "$QEMU" ] && [ -x /usr/libexec/qemu-binfmt/x86_64-binfmt-P ]; then
+            QEMU=/usr/libexec/qemu-binfmt/x86_64-binfmt-P
+          fi
+          if [ -z "$QEMU" ]; then
+            echo "::error::没装上 qemu 用户态模拟器，冒烟测试无法执行"
+            exit 1
+          fi
+          echo "qemu: $QEMU"
+
           cat > /tmp/smoke.toml <<'EOF'
           network_code = "0000000000"
           server = ["vnt2.rustvnt.com:29872"]
           password = "smoke-test-password"
           device_mode = "no"
           EOF
+
           set +e
-          timeout 30 qemu-x86_64-static -cpu Nehalem \
+          timeout 30 $QEMU -cpu Nehalem \
             ./target/x86_64-unknown-linux-musl/release/vnt2_web --conf /tmp/smoke.toml > /tmp/smoke.log 2>&1
           RC=$?
           set -e
           tail -15 /tmp/smoke.log
           echo "exit=$RC"
+
           if grep -qi "illegal instruction" /tmp/smoke.log || [ "$RC" = "132" ]; then
             echo "::error::产物在没有 AVX 的 CPU 上 SIGILL，AVX 门控失效，不要发布这个包"
             exit 1
           fi
-          grep -qE "Starting VNT service|Cert Fingerprint|Network Started" /tmp/smoke.log \
-            || { echo "::error::没走到网络启动路径，冒烟测试无效"; exit 1; }
+          # 必须真的走到证书生成之后，否则这次测试等于没测
+          grep -qE "Cert Fingerprint|Network Started|已连接服务器" /tmp/smoke.log \
+            || { echo "::error::没走到证书生成/网络启动路径，冒烟测试无效"; exit 1; }
+          echo "冒烟测试通过：无 AVX 环境下启动正常"
 
       - name: Package
         run: |
