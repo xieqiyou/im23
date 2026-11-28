@@ -16,6 +16,14 @@
 #   2. Actions 页面点 "Run workflow"（或打 tag 触发）
 #   3. 跑完在 Actions 的 Artifacts 里下载 zip；想自动发 Release 就把 UPLOAD_RELEASE 改成 true
 #
+# 关于 GitHub Actions 的 Node.js 20 弃用提示：
+#   下面所有 action 都已换成 node24 运行时的主版本，不会再出现
+#   "Node.js 20 is deprecated ... are being forced to run on Node.js 24" 这类警告。
+#   checkout@v7 / setup-node@v7 / upload-artifact@v7 / download-artifact@v8 /
+#   cache@v6 / pnpm/action-setup@v6 / action-gh-release@v3 均要求 runner >= 2.327.1，
+#   GitHub 托管的 ubuntu-latest 没问题；自建 runner 记得先升级。
+#   以后新增 action 时，注意选 node24 版本，别再用 @v4 这一代。
+#
 name: Build VNT
 
 on:
@@ -57,7 +65,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve source ref
         run: |
@@ -75,12 +83,12 @@ jobs:
           git -C src log -1 --oneline
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 10.34.5
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -95,7 +103,7 @@ jobs:
         run: pnpm build:web
 
       - name: Upload Web static files
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: vnt-web-static
           path: src/vnt-web/static
@@ -139,7 +147,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve source ref
         run: |
@@ -160,7 +168,7 @@ jobs:
           rm -rf src/vnt-web/static && mkdir -p src/vnt-web/static
 
       - name: Download Web static files
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: vnt-web-static
           path: src/vnt-web/static
@@ -169,7 +177,7 @@ jobs:
         run: git -C src submodule update --init --recursive || true
 
       - name: Cargo cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -433,7 +441,7 @@ jobs:
 
       - name: Upload artifact
         if: env.UPLOAD_ARTIFACT == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Vnt-${{ matrix.TARGET }}
           path: ./artifacts/*
@@ -450,7 +458,7 @@ jobs:
     steps:
       - name: Download all artifacts
         if: env.UPLOAD_RELEASE == 'true' || env.UPLOAD_COWTRANSFER == 'true' || env.UPLOAD_WETRANSFER == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -498,7 +506,7 @@ jobs:
           [ "$UPLOAD_WETRANSFER" = "true" ] && echo "" >> release.txt && echo "🔗 [WeTransfer](${{ steps.wetransfer.outputs.url }})" >> release.txt
 
       - name: Upload binaries to release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         if: env.UPLOAD_RELEASE == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -508,11 +516,18 @@ jobs:
           body_path: release.txt
           files: artifacts/*.zip
 
+      # dev-drprasad/delete-older-releases 只到 node20 且已不维护，换成 runner 自带的 gh CLI，
+      # 行为一致：按发布时间保留最新 RELEASE_KEEP_LATEST 个，其余连同 tag 一起删掉。
       - name: Remove old releases
-        uses: dev-drprasad/delete-older-releases@v0.3.4
         if: env.UPLOAD_RELEASE == 'true' && !cancelled()
-        with:
-          keep_latest: ${{ env.RELEASE_KEEP_LATEST }}
-          delete_tags: true
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          KEEP=${RELEASE_KEEP_LATEST:-3}
+          gh release list --limit 100 --json tagName --jq '.[].tagName' > /tmp/tags.txt
+          echo "现有 release（新→旧）："; cat /tmp/tags.txt
+          tail -n +$((KEEP + 1)) /tmp/tags.txt | while read -r t; do
+            [ -z "$t" ] && continue
+            echo "删除 $t"
+            gh release delete "$t" --yes --cleanup-tag || echo "::warning::删除 $t 失败，跳过"
+          done
