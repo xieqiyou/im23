@@ -1,0 +1,425 @@
+#
+# 编译 VNT（x86 软路由版 + 各类路由器版）
+#
+# 结构参考 P3TERX/Actions-OpenWrt：源码克隆 → 编译 → 产物上传 → Release 发布
+# 编译步骤参考 vnt-dev/vnt 官方 .github/workflows/rust.yml
+#
+# 与官方发布包的核心差别只有一处：
+#   x86_64 目标的编译基线被钉死在 SSE2（-C target-cpu=x86-64 + 禁用 avx/avx2/fma/bmi）
+#   原因：官方 musl x64 包里有一段被编译成 VEX/AVX 编码的代码且没有 CPUID 门控，
+#         在无 AVX 的 CPU（Pentium/Celeron Gold、Atom、J1900、部分 KVM 虚拟机）上
+#         一启动网络就 SIGILL（Illegal instruction）。
+#   路由器架构（mips/mipsel/aarch64）不存在这个问题，按官方原样编译。
+#
+# 用法：
+#   1. 在自己的 GitHub 仓库新建 .github/workflows/build-vnt.yml，粘贴本文件
+#   2. Actions 页面点 "Run workflow"（或打 tag 触发）
+#   3. 跑完在 Actions 的 Artifacts 里下载 zip；想自动发 Release 就把 UPLOAD_RELEASE 改成 true
+#
+name: Build VNT
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+    inputs:
+      vnt_ref:
+        description: 'vnt 源码版本（tag / 分支 / commit），留空则用下方 REPO_REF'
+        required: false
+        default: ''
+  push:
+    tags:
+      - '*'
+
+permissions:
+  contents: write
+
+env:
+  # ======= 源码地址与版本（按需修改）=======
+  REPO_URL: https://github.com/vnt-dev/vnt
+  REPO_REF: v2.0.12
+
+  # ======= 上传开关（沿用 OpenWrt 模板语义）=======
+  UPLOAD_ARTIFACT: true        # 上传到 Actions Artifacts
+  UPLOAD_RELEASE: false        # 额外发一个 Release（需要 contents: write 权限）
+  UPLOAD_COWTRANSFER: false    # 传奶牛快传（依赖外部脚本，见下方注释）
+  UPLOAD_WETRANSFER: false     # 传 WeTransfer
+  RELEASE_KEEP_LATEST: 3       # Release 只保留最近几个
+
+  CARGO_TERM_COLOR: always
+  TZ: Asia/Shanghai
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1) 先编 Web 前端：vnt2_web 的界面资源在仓库里没有预编译产物，必须自己 pnpm build
+  # ---------------------------------------------------------------------------
+  build-web:
+    name: Build Web frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve source ref
+        run: |
+          REF="${{ github.event.inputs.vnt_ref }}"
+          echo "REF=${REF:-$REPO_REF}" >> $GITHUB_ENV
+
+      # 注意顺序：必须先克隆源码，setup-node 的 pnpm 缓存要根据 lockfile 计算 key
+      - name: Clone vnt source code
+        run: |
+          echo "repo=$REPO_URL ref=$REF"
+          if ! git clone --depth 1 --branch "$REF" "$REPO_URL" src; then
+            git clone "$REPO_URL" src
+            git -C src checkout "$REF"
+          fi
+          git -C src log -1 --oneline
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.5
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: src/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        working-directory: src
+        run: pnpm install --frozen-lockfile
+
+      - name: Build shared Web frontend
+        working-directory: src
+        run: pnpm build:web
+
+      - name: Upload Web static files
+        uses: actions/upload-artifact@v4
+        with:
+          name: vnt-web-static
+          path: src/vnt-web/static
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # 2) 按架构编译：x86_64 + 路由器（mipsel / mips / aarch64）
+  #    不需要的架构直接注释掉对应 matrix 条目即可
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build ${{ matrix.TARGET }}
+    needs: build-web
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # x86_64：软路由 / OpenWrt x86 / 普通 Linux —— 唯一需要钉 SSE2 的目标
+          - TARGET: x86_64-unknown-linux-musl
+            SSE2_BASELINE: true
+            ZIP_SUFFIX: -sse2
+          # 小端 MIPS：MT7620 / MT7621 / MT76x8 等最常见路由器
+          - TARGET: mipsel-unknown-linux-musl
+            ZIP_SUFFIX: ''
+          # 大端 MIPS：ath79（AR71xx/AR9xxx）等
+          - TARGET: mips-unknown-linux-musl
+            ZIP_SUFFIX: ''
+          # ARM64：R2S/R4S/ipq807x 等 ARM 路由器
+          - TARGET: aarch64-unknown-linux-musl
+            ZIP_SUFFIX: ''
+          # 需要的话取消下面两行注释（armv7 / arm 老路由器）
+          # - TARGET: armv7-unknown-linux-musleabihf
+          #   ZIP_SUFFIX: ''
+          # - TARGET: arm-unknown-linux-musleabihf
+          #   ZIP_SUFFIX: ''
+
+    env:
+      TARGET: ${{ matrix.TARGET }}
+      SSE2_BASELINE: ${{ matrix.SSE2_BASELINE }}
+      ZIP_SUFFIX: ${{ matrix.ZIP_SUFFIX }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve source ref
+        run: |
+          REF="${{ github.event.inputs.vnt_ref }}"
+          echo "REF=${REF:-$REPO_REF}" >> $GITHUB_ENV
+
+      - name: Clone vnt source code
+        run: |
+          echo "repo=$REPO_URL ref=$REF target=$TARGET"
+          if ! git clone --depth 1 --branch "$REF" "$REPO_URL" src; then
+            git clone "$REPO_URL" src
+            git -C src checkout "$REF"
+          fi
+          git -C src log -1 --oneline
+
+      - name: Replace Web static files with current frontend build
+        run: |
+          rm -rf src/vnt-web/static && mkdir -p src/vnt-web/static
+
+      - name: Download Web static files
+        uses: actions/download-artifact@v4
+        with:
+          name: vnt-web-static
+          path: src/vnt-web/static
+
+      - name: Init submodules
+        run: git -C src submodule update --init --recursive || true
+
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src/target
+          key: cargo-${{ matrix.TARGET }}-${{ hashFiles('src/Cargo.lock') }}
+          restore-keys: cargo-${{ matrix.TARGET }}-
+
+      - name: Install and configure dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler clang llvm musl-tools libc6-dev \
+                                  libboost-all-dev zip unzip wget perl
+
+          # 交叉工具链（musl.cc 的预编译包，由 vnt 官方镜像转发）
+          case $TARGET in
+            mipsel-unknown-linux-musl)
+              MUSL_URI=mipsel-linux-muslsf-cross
+              URL=mipsel-linux-muslsf
+              ;;
+            mips-unknown-linux-musl)
+              MUSL_URI=mips-linux-muslsf-cross
+              URL=mips-linux-muslsf
+              ;;
+            aarch64-unknown-linux-musl)
+              MUSL_URI=aarch64-linux-musl-cross
+              ;;
+            armv7-unknown-linux-musleabihf)
+              MUSL_URI=armv7l-linux-musleabihf-cross
+              ;;
+            arm-unknown-linux-musleabihf)
+              MUSL_URI=arm-linux-musleabihf-cross
+              ;;
+          esac
+
+          if [ -n "$MUSL_URI" ]; then
+            sudo mkdir -p /opt/musl_gcc
+            sudo chown -R $USER:$GROUPS /opt/musl_gcc
+            wget -c -q "https://github.com/rustp2p/musl-cross/releases/download/0.0.1/$MUSL_URI.tgz" -P /opt/musl_gcc/
+            tar zxf "/opt/musl_gcc/$MUSL_URI.tgz" -C /opt/musl_gcc/
+            sudo ln -sf /opt/musl_gcc/$MUSL_URI/bin/*gcc /usr/bin/
+          fi
+
+          # mips 是 tier-3 目标：没有预编译 std，只能 nightly + build-std，并补齐 libunwind
+          if [[ $TARGET =~ ^mips.*$ ]]; then            cd /opt/musl_gcc/${URL}-cross/lib/gcc/${URL}/11.2.1
+            cp libgcc_eh.a libunwind.a
+            rustup toolchain install nightly-x86_64-unknown-linux-gnu
+            rustup component add rust-src --toolchain nightly-x86_64-unknown-linux-gnu
+            RUST_LIB_SRC=$HOME/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/
+            if [[ -f $RUST_LIB_SRC/library/Cargo.lock && ! -f $RUST_LIB_SRC/Cargo.lock ]]; then
+              cp -f $RUST_LIB_SRC/library/Cargo.lock $RUST_LIB_SRC/Cargo.lock
+            fi
+            echo "RUST_LIB_SRC=$RUST_LIB_SRC" >> $GITHUB_ENV
+          fi
+
+      - name: Install rust target
+        if: ${{ ! startsWith(matrix.TARGET, 'mips') }}
+        run: rustup target add $TARGET
+
+      - name: Select C compiler
+        run: |
+          # 静态 musl 目标用 musl-gcc 编 C 依赖（ring 等），避免把 glibc 的头文件掺进来
+          if [ "$TARGET" = "x86_64-unknown-linux-musl" ]; then
+            echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> $GITHUB_ENV
+          fi
+
+      - name: Write cargo config (核心：x86_64 钉死 SSE2)
+        run: |
+          mkdir -p ~/.cargo
+          cat >> ~/.cargo/config.toml <<EOF
+          [target.x86_64-unknown-linux-musl]
+          rustflags = ["-C", "target-cpu=x86-64", "-C", "target-feature=+crt-static,+sse2,-avx,-avx2,-fma,-bmi1,-bmi2", "-C", "strip=symbols"]
+          [target.aarch64-unknown-linux-musl]
+          linker = "aarch64-linux-musl-gcc"
+          rustflags = ["-C", "target-feature=+crt-static", "-C", "strip=symbols"]
+          [target.armv7-unknown-linux-musleabihf]
+          linker = "armv7l-linux-musleabihf-gcc"
+          rustflags = ["-C", "target-feature=+crt-static", "-C", "strip=symbols"]
+          [target.arm-unknown-linux-musleabihf]
+          linker = "arm-linux-musleabihf-gcc"
+          rustflags = ["-C", "target-feature=+crt-static", "-C", "strip=symbols"]
+          [target.mipsel-unknown-linux-musl]
+          linker = "mipsel-linux-muslsf-gcc"
+          rustflags = ["-C", "target-feature=+crt-static", "-C", "strip=symbols", "-C", "link-arg=-static",
+          "-C", "relocation-model=static", "-C", "link-arg=-no-pie", "--cfg", "compiler_builtins_no_debug",
+          "-L", "/opt/musl_gcc/${URL}-cross/${URL}/lib",
+          "-L", "/opt/musl_gcc/${URL}-cross/lib/gcc/${URL}/11.2.1"]
+          [target.mips-unknown-linux-musl]
+          linker = "mips-linux-muslsf-gcc"
+          rustflags = ["-C", "target-feature=+crt-static", "-C", "strip=symbols", "-C", "link-arg=-static",
+          "-C", "relocation-model=static", "-C", "link-arg=-no-pie", "--cfg", "compiler_builtins_no_debug",
+          "-L", "/opt/musl_gcc/${URL}-cross/${URL}/lib",
+          "-L", "/opt/musl_gcc/${URL}-cross/lib/gcc/${URL}/11.2.1"]
+          EOF
+
+      - name: Build VNT
+        working-directory: src
+        run: |
+          set -e
+          if [[ $TARGET =~ ^mips.*$ ]]; then
+            cargo +nightly build --release --verbose --target $TARGET -Z build-std=std,panic_abort --bin vnt2_web --features vnt-web
+            cargo +nightly build --release --verbose --target $TARGET -Z build-std=std,panic_abort --bin vnt2_cli --features vnt-ipc
+            cargo +nightly build --release --verbose --target $TARGET -Z build-std=std,panic_abort --bin vnt2_ctrl --features vnt-ipc
+          else
+            cargo build --release --verbose --target $TARGET --bin vnt2_web --features vnt-web
+            cargo build --release --verbose --target $TARGET --bin vnt2_cli --features vnt-ipc
+            cargo build --release --verbose --target $TARGET --bin vnt2_ctrl --features vnt-ipc
+          fi
+          file ./target/$TARGET/release/vnt2_web || true
+          ldd  ./target/$TARGET/release/vnt2_web || true
+
+      - name: Verify binary
+        working-directory: src
+        run: |
+          B=./target/$TARGET/release/vnt2_web
+          echo "=== size"; ls -l $B
+          if [ "$SSE2_BASELINE" = "true" ]; then
+            echo "=== AVX 指纹（vzeroupper 只剩 ring 里被 CPUID 门控的汇编，属正常）"
+            echo "vzeroupper=$(objdump -d $B | grep -c vzeroupper || true)"
+            echo "ymm 指令=$(objdump -d $B | grep -c '%ymm' || true)"
+            echo "=== 确认没有把 AVX 当成基线：以下应为 0"
+            objdump -d $B | grep -cE 'vpxor +%xmm0,%xmm0,%xmm0' || true
+          fi
+
+      - name: Smoke test on a CPU without AVX
+        if: matrix.TARGET == 'x86_64-unknown-linux-musl'
+        working-directory: src
+        run: |
+          # 2.0.12 官方包就是在这里翻的车：rustc 1.99.1 把证书生成那段代码编成了
+          # vpxor/vmovdqu %ymm0（VEX 编码）且没有 CPUID 门控，无 AVX 的 CPU 直接 #UD。
+          # 用 qemu 模拟 Nehalem（无 AVX/AVX2/BMI）跑真实启动路径，一旦再出现 SIGILL 就让构建失败。
+          sudo apt-get install -y qemu-user-static
+          cat > /tmp/smoke.toml <<'EOF'
+          network_code = "0000000000"
+          server = ["vnt2.rustvnt.com:29872"]
+          password = "smoke-test-password"
+          device_mode = "no"
+          EOF
+          set +e
+          timeout 30 qemu-x86_64-static -cpu Nehalem \
+            ./target/x86_64-unknown-linux-musl/release/vnt2_web --conf /tmp/smoke.toml > /tmp/smoke.log 2>&1
+          RC=$?
+          set -e
+          tail -15 /tmp/smoke.log
+          echo "exit=$RC"
+          if grep -qi "illegal instruction" /tmp/smoke.log || [ "$RC" = "132" ]; then
+            echo "::error::产物在没有 AVX 的 CPU 上 SIGILL，AVX 门控失效，不要发布这个包"
+            exit 1
+          fi
+          grep -qE "Starting VNT service|Cert Fingerprint|Network Started" /tmp/smoke.log \
+            || { echo "::error::没走到网络启动路径，冒烟测试无效"; exit 1; }
+
+      - name: Package
+        run: |
+          mkdir -p artifacts package
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG=$(git -C src describe --tags --always 2>/dev/null || echo "${GITHUB_SHA::8}")
+          fi
+          ZIP_NAME="vnt2-${TARGET}-${TAG}${ZIP_SUFFIX}.zip"
+          for b in vnt2_web vnt2_cli vnt2_ctrl; do
+            [ -f "src/target/$TARGET/release/$b" ] && cp "src/target/$TARGET/release/$b" package/
+          done
+          ls -l package
+          ( cd package && zip "../artifacts/$ZIP_NAME" ./* )
+          echo "=== artifacts"; ls -lh artifacts
+
+      - name: Upload artifact
+        if: env.UPLOAD_ARTIFACT == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vnt-${{ matrix.TARGET }}
+          path: ./artifacts/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 3) 发布：把各架构产物汇总，发一个 Release（UPLOAD_RELEASE=false 时自动跳过步骤）
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish Release
+    needs: build
+    if: ${{ always() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        if: env.UPLOAD_RELEASE == 'true' || env.UPLOAD_COWTRANSFER == 'true' || env.UPLOAD_WETRANSFER == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List files
+        if: env.UPLOAD_RELEASE == 'true' || env.UPLOAD_COWTRANSFER == 'true' || env.UPLOAD_WETRANSFER == 'true'
+        run: find artifacts -type f -exec ls -lh {} \;
+
+      # 说明：这两个网盘上传沿用 OpenWrt 模板的写法，脚本走 git.io/file-transfer。
+      # git.io 已于 2022 年停止服务，如果你的场景真的要用网盘，把下面两条 curl 换成
+      # 可用的 transfer 安装地址；默认关闭，不影响 Artifacts / Release。
+      - name: Upload to Cowtransfer
+        id: cowtransfer
+        if: env.UPLOAD_COWTRANSFER == 'true'
+        run: |
+          curl -fsSL git.io/file-transfer | sh || { echo "::warning::网盘脚本不可用，已跳过"; exit 0; }
+          ./transfer cow --block 2621440 -s -p 64 --no-progress artifacts/*.zip 2>&1 | tee cowtransfer.log
+          echo "::warning file=cowtransfer.com::$(grep https cowtransfer.log | head -1)"
+          echo "url=$(grep https cowtransfer.log | head -1 | cut -f3 -d' ')" >> $GITHUB_OUTPUT
+
+      - name: Upload to WeTransfer
+        id: wetransfer
+        if: env.UPLOAD_WETRANSFER == 'true'
+        run: |
+          curl -fsSL git.io/file-transfer | sh || { echo "::warning::网盘脚本不可用，已跳过"; exit 0; }
+          ./transfer wet -s -p 16 --no-progress artifacts/*.zip 2>&1 | tee wetransfer.log
+          echo "::warning file=wetransfer.com::$(grep https wetransfer.log | head -1)"
+          echo "url=$(grep https wetransfer.log | head -1 | cut -f3 -d' ')" >> $GITHUB_OUTPUT
+
+      - name: Generate release tag
+        id: tag
+        if: env.UPLOAD_RELEASE == 'true'
+        run: |
+          echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
+          touch release.txt
+          echo "自编译 vnt2（源码 $REPO_URL @ $REPO_REF）" >> release.txt
+          echo "" >> release.txt
+          echo "| 文件 | 适用平台 |" >> release.txt
+          echo "| --- | --- |" >> release.txt
+          echo "| x86_64-...-sse2.zip | x86 软路由 / OpenWrt x86_64，**SSE2 基线，无 AVX 的 CPU 可用** |" >> release.txt
+          echo "| mipsel-...zip | MT7620/7621 等小端 MIPS 路由器 |" >> release.txt
+          echo "| mips-...zip | ath79 等大端 MIPS 路由器 |" >> release.txt
+          echo "| aarch64-...zip | ARM64 路由器 |" >> release.txt
+          [ "$UPLOAD_COWTRANSFER" = "true" ] && echo "" >> release.txt && echo "🔗 [Cowtransfer](${{ steps.cowtransfer.outputs.url }})" >> release.txt
+          [ "$UPLOAD_WETRANSFER" = "true" ] && echo "" >> release.txt && echo "🔗 [WeTransfer](${{ steps.wetransfer.outputs.url }})" >> release.txt
+
+      - name: Upload binaries to release
+        uses: softprops/action-gh-release@v2
+        if: env.UPLOAD_RELEASE == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.tag.outputs.release_tag }}
+          name: VNT ${{ steps.tag.outputs.release_tag }}
+          body_path: release.txt
+          files: artifacts/*.zip
+
+      - name: Remove old releases
+        uses: dev-drprasad/delete-older-releases@v0.3.4
+        if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+        with:
+          keep_latest: ${{ env.RELEASE_KEEP_LATEST }}
+          delete_tags: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
