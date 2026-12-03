@@ -1,0 +1,332 @@
+#
+# 编译 VNTS2（服务端）—— 只出 x86_64 软路由版，SSE2 基线
+#
+# 为什么要自己编：
+#   官方发布的 vnts2-x86_64-unknown-linux-musl 包和 vnt2 是同一个毛病 —— 新版工具链
+#   把一部分代码编成了 VEX/AVX 编码的指令且没有 CPUID 门控，在没有 AVX 的 CPU
+#   （Pentium/Celeron Gold、Atom、J1900、部分 KVM 虚拟机）上一启动就 SIGILL。
+#   这里用 -C target-cpu=x86-64 + 关掉 avx/avx2/fma/bmi 把基线钉死在 SSE2，
+#   再用 qemu 模拟 Nehalem（无 AVX）实跑一遍启动路径，编出来必崩就直接让构建失败。
+#
+# 与上游 .github/workflows/rust.yml 的差别：
+#   1. 只留 x86_64-unknown-linux-musl，删掉 aarch64/arm/mips/macOS/Windows/FreeBSD 分支；
+#   2. x86_64 的 rustflags 加了 SSE2 基线（上游只有 +crt-static）；
+#   3. 所有 action 升到 node24 版本，不再有 Node.js 20 弃用提示；
+#   4. 上游用 apt 装 protobuf-compiler，这里不用：build.rs 走 protoc-bin-vendored 自带 protoc；
+#   5. 上游的 git submodule 步骤删掉，vnts 仓库没有 .gitmodules；
+#   6. 增加 AVX 指纹检查 + 无 AVX 环境冒烟测试；
+#   7. 保留上传开关（Artifacts / Release）。
+#
+# 用法：
+#   1. 在自己的仓库新建 .github/workflows/build-vnts2.yml，粘贴本文件；
+#   2. Actions 页面点 "Run workflow"，或打 tag 触发；
+#   3. 跑完在 Artifacts 下载 zip；要自动发 Release 就把 UPLOAD_RELEASE 改成 true。
+#
+name: Build VNTS2
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+    inputs:
+      vnts_ref:
+        description: 'vnts 源码版本（tag / 分支 / commit），留空则用下方 REPO_REF'
+        required: false
+        default: ''
+  push:
+    tags:
+      - '*'
+
+permissions:
+  contents: write
+
+env:
+  # ======= 源码地址与版本（按需修改）=======
+  # 注意：路径结构（frontend/、static/）是按 master 核对的。
+  # 想复现官方发布包那一版代码，把 REPO_REF 改成 v2.0.9。
+  REPO_URL: https://github.com/vnt-dev/vnts
+  REPO_REF: master
+
+  # ======= 上传开关（沿用 OpenWrt 模板语义）=======
+  UPLOAD_ARTIFACT: true        # 上传到 Actions Artifacts
+  UPLOAD_RELEASE: false        # 额外发一个 Release（需要 contents: write 权限）
+  RELEASE_KEEP_LATEST: 3       # Release 只保留最近几个
+
+  CARGO_TERM_COLOR: always
+  TZ: Asia/Shanghai
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1) 先编 Web 管理端：前端源码在 frontend/，Vite 直接输出到仓库根的 static/，
+  #    由 rust-embed 内嵌进二进制，所以必须先有 static/ 才能编 Rust。
+  # ---------------------------------------------------------------------------
+  build-web:
+    name: Build Web frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Resolve source ref
+        run: |
+          REF="${{ github.event.inputs.vnts_ref }}"
+          echo "REF=${REF:-$REPO_REF}" >> $GITHUB_ENV
+
+      # 顺序不能反：setup-node 的 pnpm 缓存 key 要根据 lockfile 算，得先有源码
+      - name: Clone vnts source code
+        run: |
+          echo "repo=$REPO_URL ref=$REF"
+          if ! git clone --depth 1 --branch "$REF" "$REPO_URL" src; then
+            git clone "$REPO_URL" src
+            git -C src checkout "$REF"
+          fi
+          git -C src log -1 --oneline
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10.34.5
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: src/frontend/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        working-directory: src/frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Web frontend
+        working-directory: src/frontend
+        run: pnpm build
+
+      - name: Upload Web static files
+        uses: actions/upload-artifact@v7
+        with:
+          name: vnts-web-static
+          path: src/static
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # 2) 编 vnts2（x86_64 musl，SSE2 基线）
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build x86_64-unknown-linux-musl
+    needs: build-web
+    runs-on: ubuntu-latest
+
+    env:
+      TARGET: x86_64-unknown-linux-musl
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Resolve source ref
+        run: |
+          REF="${{ github.event.inputs.vnts_ref }}"
+          echo "REF=${REF:-$REPO_REF}" >> $GITHUB_ENV
+
+      - name: Clone vnts source code
+        run: |
+          echo "repo=$REPO_URL ref=$REF target=$TARGET"
+          if ! git clone --depth 1 --branch "$REF" "$REPO_URL" src; then
+            git clone "$REPO_URL" src
+            git -C src checkout "$REF"
+          fi
+          git -C src log -1 --oneline
+
+      - name: Replace Web static files with current frontend build
+        run: |
+          rm -rf src/static && mkdir -p src/static
+
+      - name: Download Web static files
+        uses: actions/download-artifact@v8
+        with:
+          name: vnts-web-static
+          path: src/static
+
+      - name: Cargo cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src/target
+          key: cargo-${{ env.TARGET }}-${{ hashFiles('src/Cargo.lock') }}
+          restore-keys: cargo-${{ env.TARGET }}-
+
+      # protoc 由 protoc-bin-vendored 自带（build.rs 里显式指定），不需要 apt 装 protobuf-compiler。
+      # musl-tools 提供 musl-gcc，ring / libsqlite3-sys 这些 C 依赖要靠它编。
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm musl-tools libc6-dev perl binutils zip unzip wget file
+
+      - name: Install rust target
+        run: rustup target add $TARGET
+
+      - name: Select C compiler
+        run: |
+          echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> $GITHUB_ENV
+          echo "AR_x86_64_unknown_linux_musl=ar" >> $GITHUB_ENV
+
+      # -----------------------------------------------------------------------
+      # 核心：把 x86_64 基线钉死在 SSE2
+      # -----------------------------------------------------------------------
+      - name: Write cargo config (SSE2 baseline)
+        run: |
+          mkdir -p ~/.cargo
+          CFG=$HOME/.cargo/config.toml
+          : > "$CFG"
+          echo '[target.x86_64-unknown-linux-musl]' >> "$CFG"
+          echo 'rustflags = ["-C","target-cpu=x86-64","-C","target-feature=+crt-static,+sse2,-avx,-avx2,-fma,-bmi1,-bmi2","-C","strip=symbols"]' >> "$CFG"
+          echo "=== $CFG"
+          cat "$CFG"
+
+      - name: Build vnts2
+        working-directory: src
+        run: |
+          set -e
+          cargo build --release --target $TARGET --bin vnts2
+          file ./target/$TARGET/release/vnts2 || true
+          ldd  ./target/$TARGET/release/vnts2 || true
+
+      - name: Verify binary
+        working-directory: src
+        run: |
+          B=./target/$TARGET/release/vnts2
+          echo "=== size"; ls -l $B
+          echo "=== 与官方包的 AVX 指纹对比（vzeroupper 只剩 ring 里被 CPUID 门控的汇编，属正常）"
+          echo "vzeroupper=$(objdump -d $B | grep -c vzeroupper || true)"
+          echo "ymm 指令=$(objdump -d $B | grep -c '%ymm' || true)"
+          echo "=== 确认没有把 AVX 当基线用（证书生成的 vpxor 模式，应为 0）"
+          objdump -d $B | grep -cE 'vpxor +%xmm0,%xmm0,%xmm0' || true
+
+      # -----------------------------------------------------------------------
+      # 无 AVX 环境冒烟测试
+      # vnts2 不带 --conf 时会用默认值（TCP/QUIC/WSS 29872、Web 29871、自动生成证书），
+      # 在空目录里直接跑即可走到 get_cert_and_key 和 "Fingerprint:" 这一步 —— 正是
+      # 官方包翻车的位置。
+      # -----------------------------------------------------------------------
+      - name: Smoke test on a CPU without AVX
+        working-directory: src
+        run: |
+          sudo apt-get install -y qemu-user || sudo apt-get install -y qemu-user-binfmt
+
+          QEMU=""
+          for c in qemu-x86_64 qemu-x86_64-static; do
+            if command -v "$c" >/dev/null 2>&1; then QEMU=$c; break; fi
+          done
+          if [ -z "$QEMU" ] && [ -x /usr/libexec/qemu-binfmt/x86_64-binfmt-P ]; then
+            QEMU=/usr/libexec/qemu-binfmt/x86_64-binfmt-P
+          fi
+          if [ -z "$QEMU" ]; then
+            echo "::error::没装上 qemu 用户态模拟器，冒烟测试无法执行"
+            exit 1
+          fi
+          echo "qemu: $QEMU"
+
+          BIN="$PWD/target/$TARGET/release/vnts2"
+          WORK=$(mktemp -d)
+          cd "$WORK"
+          echo "workdir=$WORK"
+
+          set +e
+          timeout 60 $QEMU -cpu Nehalem "$BIN" > smoke.log 2>&1
+          RC=$?
+          set -e
+          tail -25 smoke.log
+          echo "exit=$RC"
+
+          if grep -qi "illegal instruction" smoke.log || [ "$RC" = "132" ]; then
+            echo "::error::产物在没有 AVX 的 CPU 上 SIGILL，AVX 门控失效，不要发布这个包"
+            exit 1
+          fi
+          # 必须真的走到证书指纹打印，否则这次测试等于没测
+          grep -q "Fingerprint:" smoke.log || {
+            echo "::error::没走到证书生成路径，冒烟测试无效"
+            exit 1
+          }
+          echo "冒烟测试通过：无 AVX 环境下启动正常，证书已生成"
+
+      - name: Package
+        run: |
+          mkdir -p artifacts package
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG=$(git -C src describe --tags --always 2>/dev/null || echo "${GITHUB_SHA::8}")
+          fi
+          ZIP_NAME="vnts2-${TARGET}-${TAG}-sse2.zip"
+          cp "src/target/$TARGET/release/vnts2" package/
+          ls -l package
+          ( cd package && zip "../artifacts/$ZIP_NAME" ./vnts2 )
+          echo "=== artifacts"; ls -lh artifacts
+
+      - name: Upload artifact
+        if: env.UPLOAD_ARTIFACT == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Vnts2-${{ env.TARGET }}
+          path: ./artifacts/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 3) 发布（UPLOAD_RELEASE=false 时全部跳过）
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish Release
+    needs: build
+    if: ${{ always() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        if: env.UPLOAD_RELEASE == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List files
+        if: env.UPLOAD_RELEASE == 'true'
+        run: find artifacts -type f -exec ls -lh {} \;
+
+      - name: Generate release tag
+        id: tag
+        if: env.UPLOAD_RELEASE == 'true'
+        run: |
+          echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
+          touch release.txt
+          echo "自编译 vnts2（源码 $REPO_URL @ $REPO_REF）" >> release.txt
+          echo "" >> release.txt
+          echo "| 文件 | 适用平台 |" >> release.txt
+          echo "| --- | --- |" >> release.txt
+          echo "| x86_64-...-sse2.zip | x86 软路由 / OpenWrt x86_64，**SSE2 基线，无 AVX 的 CPU 可用** |" >> release.txt
+
+      - name: Upload binaries to release
+        uses: softprops/action-gh-release@v3
+        if: env.UPLOAD_RELEASE == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.tag.outputs.release_tag }}
+          name: VNTS2 ${{ steps.tag.outputs.release_tag }}
+          body_path: release.txt
+          files: artifacts/*.zip
+
+      # dev-drprasad/delete-older-releases 已停更且只到 node20，用 runner 自带的 gh CLI
+      - name: Remove old releases
+        if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          KEEP=${RELEASE_KEEP_LATEST:-3}
+          gh release list --limit 100 --json tagName --jq '.[].tagName' > /tmp/tags.txt
+          echo "现有 release（新→旧）："; cat /tmp/tags.txt
+          tail -n +$((KEEP + 1)) /tmp/tags.txt | while read -r t; do
+            [ -z "$t" ] && continue
+            echo "删除 $t"
+            gh release delete "$t" --yes --cleanup-tag || echo "::warning::删除 $t 失败，跳过"
+          done
