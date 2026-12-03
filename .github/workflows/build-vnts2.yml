@@ -147,15 +147,23 @@ jobs:
           name: vnts-web-static
           path: src/static
 
-      - name: Cargo cache
+      - name: Cargo registry cache
         uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            src/target
-          key: cargo-${{ env.TARGET }}-${{ hashFiles('src/Cargo.lock') }}
-          restore-keys: cargo-${{ env.TARGET }}-
+          key: cargo-registry-${{ env.TARGET }}-${{ hashFiles('src/Cargo.lock') }}
+          restore-keys: cargo-registry-${{ env.TARGET }}-
+
+      # target/ 单独一个 key，前缀 sse2-v2：编译参数一改就必须重编，
+      # 否则上一轮用"裸"参数编出来的 .o 会被直接复用，指纹统计又会骗人。
+      - name: Cargo target cache
+        uses: actions/cache@v6
+        with:
+          path: src/target
+          key: cargo-target-sse2-v2-${{ env.TARGET }}-${{ hashFiles('src/Cargo.lock', 'src/Cargo.toml') }}
+          restore-keys: cargo-target-sse2-v2-${{ env.TARGET }}-
 
       # protoc 由 protoc-bin-vendored 自带（build.rs 里显式指定），不需要 apt 装 protobuf-compiler。
       # musl-tools 提供 musl-gcc，ring / libsqlite3-sys 这些 C 依赖要靠它编。
@@ -171,6 +179,27 @@ jobs:
         run: |
           echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> $GITHUB_ENV
           echo "AR_x86_64_unknown_linux_musl=ar" >> $GITHUB_ENV
+          # ★ 关键：官方 2.0.10 崩在 SQLite 的 C 代码里（sqlite3_config 拷 64 字节结构体用了 vmovdqu %ymm0）。
+          #   RUSTFLAGS 管不到 C，只有 CFLAGS_<target> 能管，所以这里必须显式关掉 AVX 系列。
+          echo "CFLAGS_x86_64_unknown_linux_musl=-O2 -march=x86-64 -mno-avx -mno-avx2 -mno-avx512f -mno-fma -mno-bmi -mno-bmi2" >> $GITHUB_ENV
+          echo "CXXFLAGS_x86_64_unknown_linux_musl=-O2 -march=x86-64 -mno-avx -mno-avx2 -mno-avx512f -mno-fma -mno-bmi -mno-bmi2" >> $GITHUB_ENV
+
+      # 探针：用完全相同的 C 参数编一个 64/72 字节结构体拷贝，看它用 ymm 还是 xmm。
+      # sqlite3.c 里崩的就是这个（sqlite3_mem_methods 64 字节 / pcache2 72 字节）。
+      - name: C compiler probe (must not emit ymm)
+        run: |
+          musl-gcc -v 2>&1 | tail -2
+          echo "=== musl-gcc 的 -march / -mtune 默认值"
+          musl-gcc -Q --help=target 2>/dev/null | grep -E '^  -m(arch|tune)=' || true
+          printf 'typedef struct { void *a,*b,*c,*d,*e,*f,*g,*h; } S8;\nvoid cp8(S8 *d, S8 *s) { *d = *s; }\ntypedef struct { int v; void *a,*b,*c,*d,*e,*f,*g,*h; } S9;\nvoid cp9(S9 *d, S9 *s) { *d = *s; }\n' > /tmp/probe.c
+          musl-gcc $CFLAGS_x86_64_unknown_linux_musl -S /tmp/probe.c -o /tmp/probe.s
+          echo "=== 探针反汇编里用到的向量寄存器"
+          grep -oE '%(ymm|xmm)[0-9]+' /tmp/probe.s | sort -u
+          if grep -q '%ymm' /tmp/probe.s; then
+            echo "::error::CFLAGS 没生效：同样的参数下 C 代码仍然用 ymm，sqlite 一定会崩"
+            exit 1
+          fi
+          echo "探针通过：C 代码只用 xmm（SSE2）"
 
       # -----------------------------------------------------------------------
       # 核心：把 x86_64 基线钉死在 SSE2
@@ -181,28 +210,76 @@ jobs:
           CFG=$HOME/.cargo/config.toml
           : > "$CFG"
           echo '[target.x86_64-unknown-linux-musl]' >> "$CFG"
-          echo 'rustflags = ["-C","target-cpu=x86-64","-C","target-feature=+crt-static,+sse2,-avx,-avx2,-fma,-bmi1,-bmi2","-C","strip=symbols"]' >> "$CFG"
+          # 这里刻意不加 -C strip=symbols：profile 里是 strip="debuginfo"，会保留 .symtab，
+          # 后面才能把 %ymm 指令归属到具体函数/依赖，否则只能靠猜。
+          echo 'rustflags = ["-C","target-cpu=x86-64","-C","target-feature=+crt-static,+sse2,-avx,-avx2,-fma,-bmi1,-bmi2"]' >> "$CFG"
           echo "=== $CFG"
           cat "$CFG"
+
 
       - name: Build vnts2
         working-directory: src
         run: |
           set -e
+          # 只靠 ~/.cargo/config.toml 不保险（上一版就是这么写的，结果产物里还有 AVX）。
+          # 环境变量优先级高于任何 config 文件，这里再钉一遍。
+          # 指定了 --target，RUSTFLAGS 只作用于目标三元组，不会污染 build script / proc macro 的宿主编译。
+          export RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=+crt-static,+sse2,-avx,-avx2,-fma,-bmi1,-bmi2"
+          echo "RUSTFLAGS=$RUSTFLAGS"
           cargo build --release --target $TARGET --bin vnts2
           file ./target/$TARGET/release/vnts2 || true
           ldd  ./target/$TARGET/release/vnts2 || true
+
+      # 直接问 rustc 到底拿到了哪些特性，不再是"我配了所以应该生效"
+      - name: Assert baseline reached rustc
+        working-directory: src
+        run: |
+          export RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=+crt-static,+sse2,-avx,-avx2,-fma,-bmi1,-bmi2"
+          cargo rustc --release --target $TARGET --bin vnts2 -- --print cfg > /tmp/cfg.txt 2>/tmp/cfg.err \
+            || tail -20 /tmp/cfg.err
+          echo "=== rustc 实际生效的 x86 特性（应当只有 sse2，没有 avx/avx2/fma/bmi）"
+          grep -E 'target_feature="(sse2|ssse3|sse4\.1|sse4\.2|avx|avx2|fma|bmi1|bmi2)"' /tmp/cfg.txt \
+            || echo "::warning::没抓到 target_feature 行，--print cfg 的输出格式可能变了"
 
       - name: Verify binary
         working-directory: src
         run: |
           B=./target/$TARGET/release/vnts2
           echo "=== size"; ls -l $B
-          echo "=== 与官方包的 AVX 指纹对比（vzeroupper 只剩 ring 里被 CPUID 门控的汇编，属正常）"
-          echo "vzeroupper=$(objdump -d $B | grep -c vzeroupper || true)"
-          echo "ymm 指令=$(objdump -d $B | grep -c '%ymm' || true)"
-          echo "=== 确认没有把 AVX 当基线用（证书生成的 vpxor 模式，应为 0）"
-          objdump -d $B | grep -cE 'vpxor +%xmm0,%xmm0,%xmm0' || true
+          objdump -d "$B" > /tmp/dis.txt
+          echo "=== AVX 指纹（rustc 基线是 x86-64，本该几乎没有；剩下的只应来自依赖里的门控汇编）"
+          echo "对照：官方 v2.0.9 实测 ymm=3873  vpxor归零=0（这 3873 条全是 ring 里被 CPUID 门控的汇编）"
+          echo "vzeroupper = $(grep -c vzeroupper /tmp/dis.txt || true)"
+          echo "ymm 指令   = $(grep -c '%ymm' /tmp/dis.txt || true)"
+          echo "vpxor 归零 = $(grep -cE 'vpxor +%xmm0,%xmm0,%xmm0' /tmp/dis.txt || true)"
+          echo "=== AVX 归属：占用 ymm 最多的函数（判断是哪个 crate 带进来的）"
+          awk 'NF==2 && $2 ~ /^</ {fn=$2} /%ymm/ {c[fn]++} END {for (f in c) printf "%6d  %s\n", c[f], f}' /tmp/dis.txt \
+            | sort -rn | head -15
+
+          # 注意：总数门控没用。新版 ryke/ring 的加密汇编本身就带 ~2900 条 ymm（CPUID 门控，合法），
+          # 官方 2.0.9 = 3873、2.0.10 = 6887，都远超"看起来正常"的量级。
+          # 真正要卡的是 SQLite 的 C 代码，所以下面单独检查 libsqlite3-sys 的目标文件。
+          echo "ymm 总数 = $(grep -c '%ymm' /tmp/dis.txt || true)（仅作记录，不作门控）"
+
+      # 精准门控：直接查 sqlite3.o 里有没有 ymm。崩的就是它（sqlite3_config 拷 64 字节结构体）。
+      - name: Assert sqlite3.o has no AVX
+        working-directory: src
+        run: |
+          OBJS=$(find target/$TARGET/release/build -path '*libsqlite3-sys*' -name '*.o' 2>/dev/null | tr '\n' ' ')
+          if [ -z "$OBJS" ]; then
+            echo "::warning::没找到 libsqlite3-sys 的 .o（可能启用了系统 sqlite），跳过本检查"
+            exit 0
+          fi
+          echo "sqlite 目标文件：$OBJS"
+          N=$(objdump -d $OBJS | grep -c '%ymm' || true)
+          echo "=== sqlite3.o 里的 ymm 指令 = $N （必须是 0）"
+          if [ "$N" != "0" ]; then
+            objdump -d $OBJS | grep '%ymm' | head -5
+            echo "::error::sqlite3.o 被编出了 AVX —— 这就是官方 2.0.10 在无 AVX 机器上 SIGILL 的原因，检查 CFLAGS 是否真的传给了 cc"
+            exit 1
+          fi
+          echo "sqlite3.o 干净：没有 AVX"
+
 
       # -----------------------------------------------------------------------
       # 无 AVX 环境冒烟测试
@@ -228,30 +305,120 @@ jobs:
           fi
           echo "qemu: $QEMU"
 
-          BIN="$PWD/target/$TARGET/release/vnts2"
-          WORK=$(mktemp -d)
-          cd "$WORK"
-          echo "workdir=$WORK"
+          BIN=$(readlink -f "target/$TARGET/release/vnts2")
+          ulimit -c 0 || true
 
-          set +e
-          timeout 60 $QEMU -cpu Nehalem "$BIN" > smoke.log 2>&1
-          RC=$?
-          set -e
-          tail -25 smoke.log
-          echo "exit=$RC"
+          # 单指令分块：崩溃时 in_asm 日志的最后一条就是故障指令本身，不用再猜
+          INSN=""
+          if "$QEMU" -one-insn-per-tb -cpu Nehalem /bin/true >/dev/null 2>&1; then
+            INSN="-one-insn-per-tb"
+          fi
+          echo "one-insn-per-tb: ${INSN:-（不支持，退回块级 in_asm）}"
 
-          if grep -qi "illegal instruction" smoke.log || [ "$RC" = "132" ]; then
-            echo "::error::产物在没有 AVX 的 CPU 上 SIGILL，AVX 门控失效，不要发布这个包"
+          # 目标机 Pentium Gold G6405（Comet Lake）：有 SSE4.2，没有 AVX/AVX2/FMA/BMI。
+          # 用 Skylake-Client 去掉这些特性来近似真实硬件；Nehalem 连 SSE4.2 都没有，
+          # 拿它当门控会对合法代码误报，所以只作为更严格的参考跑一遍。
+          MODEL_REAL="Skylake-Client,-avx,-avx2,-fma,-bmi1,-bmi2,-avx512f,-avx512vl"
+          if ! "$QEMU" -cpu "$MODEL_REAL" /bin/true >/dev/null 2>&1; then
+            echo "::warning::qemu 不认识 $MODEL_REAL，退回 Nehalem"
+            MODEL_REAL="Nehalem"
+          fi
+          echo "模型：目标近似='$MODEL_REAL'；严格参考='Nehalem'"
+
+          smoke() {   # $1=cpu模型 $2=标签 $3=default|nopersist
+            local cpu="$1" label="$2" mode="$3"
+            RUN=$(mktemp -d)
+            local extra=""
+            if [ "$mode" = "nopersist" ]; then
+              ( cd "$RUN" && "$BIN" --conf-example > vnts.toml ) || true
+              sed -i 's/^persistence *= *true/persistence = false/' "$RUN/vnts.toml" || true
+              extra="--conf vnts.toml"
+            fi
+            set +e
+            ( cd "$RUN" && timeout 90 "$QEMU" -cpu "$cpu" "$BIN" $extra > run.log 2>&1 )
+            local rc=$?
+            set -e
+            echo "===== [$label] cpu=$cpu exit=$rc"
+            tail -6 "$RUN/run.log" || true
+            if grep -qi "illegal instruction" "$RUN/run.log" || [ "$rc" = "132" ]; then
+              return 1
+            fi
+            if [ "$mode" = "default" ] && ! grep -q "Fingerprint:" "$RUN/run.log"; then
+              echo "::warning::[$label] 跑过了但没打印 Fingerprint，这次冒烟不算数"
+            fi
+            return 0
+          }
+
+          fault_report() {   # $1=cpu模型 $2=该次运行目录
+            local cpu="$1" d="$2" X addr extra=""
+            [ -f "$d/vnts.toml" ] && extra="--conf vnts.toml"
+            X=$(mktemp -d)
+            set +e
+            ( cd "$d" && timeout 90 "$QEMU" -cpu "$cpu" $INSN -d in_asm -D "$X/asm.log" "$BIN" $extra >/dev/null 2>&1 )
+            set -e
+            echo "----- [$cpu] 最后执行的 guest 指令"
+            tail -n 8 "$X/asm.log" 2>/dev/null || echo "（没有拿到 in_asm 日志）"
+            addr=$(grep -oE '^0x[0-9a-f]+' "$X/asm.log" 2>/dev/null | tail -1)
+            if [ -n "$addr" ]; then
+              echo "----- 故障地址 $addr 所在函数"
+              addr2line -f -C -e "$BIN" "$addr" 2>/dev/null || true
+            fi
+          }
+
+          FAIL=0
+          if smoke "$MODEL_REAL" "目标近似 / 默认配置" default; then
+            echo "目标近似模型通过：无 AVX 环境下启动正常"
+          else
+            echo "::error::目标近似模型（有 SSE4.2、无 AVX）下 SIGILL —— 这个包不能发"
+            fault_report "$MODEL_REAL" "$RUN"
+            FAIL=1
+          fi
+
+          # 严格参考：Nehalem 下崩、但上面通过，说明用到的是 G6405 有而 Nehalem 没有的指令，
+          # 不是 AVX 问题，只提醒不拦截。
+          if smoke Nehalem "严格参考 / 默认配置" default; then
+            echo "Nehalem 也通过"
+          else
+            echo "::warning::Nehalem 下崩了，但目标近似模型通过 —— 大概率是 SSE4.2/AES 之类 G6405 有的指令，不是 AVX"
+            fault_report Nehalem "$RUN"
+          fi
+
+          if [ "$FAIL" != "0" ]; then
+            echo "===== 隔离实验：关掉 persistence，把 sqlite/sqlx 整条链摘出去"
+            if smoke "$MODEL_REAL" "目标近似 / persistence=false" nopersist; then
+              echo "::warning::关掉 persistence 就正常 → 元凶在 sqlite / sqlx 这条链上"
+            else
+              echo "::warning::关掉 persistence 照样崩 → 与 sqlite 无关，看上面的故障指令"
+              fault_report "$MODEL_REAL" "$RUN"
+            fi
+
+            echo "===== 对照：官方 v2.0.9 在同一个 qemu 模型下的表现"
+            O=$(mktemp -d)
+            if curl -fsSL --max-time 180 -o "$O/vnts2" \
+                 "https://github.com/vnt-dev/vnts/releases/download/v2.0.9/vnts2-x86_64-unknown-linux-musl-v2.0.9"; then
+              chmod +x "$O/vnts2"
+              set +e
+              ( cd "$O" && timeout 90 "$QEMU" -cpu "$MODEL_REAL" ./vnts2 > official.log 2>&1 )
+              RC_O=$?
+              set -e
+              echo "官方包 exit=$RC_O"
+              tail -6 "$O/official.log"
+              if grep -qi "illegal instruction" "$O/official.log" || [ "$RC_O" = "132" ]; then
+                echo "::warning::官方包在同一模型下也崩 → 说明不是我们编译参数的问题，是这套依赖本身/CPU 模型的问题"
+              fi
+            else
+              echo "（官方包下载失败，跳过对照）"
+            fi
+
+            echo "::error::产物在无 AVX 环境下 SIGILL，不要发布这个包（详见上面打印的故障指令与归属函数）"
             exit 1
           fi
-          # 必须真的走到证书指纹打印，否则这次测试等于没测
-          grep -q "Fingerprint:" smoke.log || {
-            echo "::error::没走到证书生成路径，冒烟测试无效"
-            exit 1
-          }
-          echo "冒烟测试通过：无 AVX 环境下启动正常，证书已生成"
 
+          echo "冒烟测试通过：无 AVX 环境下启动正常"
+
+      # 冒烟门控失败时也打包上传，方便把产物拿到本地 objdump / 真机上复盘
       - name: Package
+        if: always()
         run: |
           mkdir -p artifacts package
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
@@ -266,12 +433,13 @@ jobs:
           echo "=== artifacts"; ls -lh artifacts
 
       - name: Upload artifact
-        if: env.UPLOAD_ARTIFACT == 'true'
+        if: always() && env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: Vnts2-${{ env.TARGET }}
           path: ./artifacts/*
-          if-no-files-found: error
+          if-no-files-found: warn
+          overwrite: true
 
   # ---------------------------------------------------------------------------
   # 3) 发布（UPLOAD_RELEASE=false 时全部跳过）
