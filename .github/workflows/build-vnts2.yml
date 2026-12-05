@@ -315,13 +315,28 @@ jobs:
           fi
           echo "one-insn-per-tb: ${INSN:-（不支持，退回块级 in_asm）}"
 
-          # 目标机 Pentium Gold G6405（Comet Lake）：有 SSE4.2，没有 AVX/AVX2/FMA/BMI。
-          # 用 Skylake-Client 去掉这些特性来近似真实硬件；Nehalem 连 SSE4.2 都没有，
-          # 拿它当门控会对合法代码误报，所以只作为更严格的参考跑一遍。
-          MODEL_REAL="Skylake-Client,-avx,-avx2,-fma,-bmi1,-bmi2,-avx512f,-avx512vl"
-          if ! "$QEMU" -cpu "$MODEL_REAL" /bin/true >/dev/null 2>&1; then
-            echo "::warning::qemu 不认识 $MODEL_REAL，退回 Nehalem"
-            MODEL_REAL="Nehalem"
+          # 目标机 Pentium Gold G6405（Comet Lake）：有 SSE4.1/4.2/AES/POPCNT，没有 AVX/AVX2/FMA/BMI。
+          # 用 Skylake-Client（同为 Skylake 微架构）关掉 AVX 家族来近似真实硬件。
+          # 各版本 qemu 接受的特征写法不同（`-avx` 简写 / `avx=off` 全写），逐个试；
+          # 每次失败都把 qemu 的原话打出来，免得下次又是一条没头没尾的"退回 Nehalem"。
+          cpu_ok() { "$QEMU" -cpu "$1" /bin/true >/dev/null 2>&1; }
+          MODEL_REAL=""
+          for cand in \
+            "Skylake-Client,avx=off,avx2=off,fma=off,bmi1=off,bmi2=off" \
+            "Skylake-Client,-avx,-avx2,-fma,-bmi1,-bmi2" \
+            "max,avx=off,avx2=off,fma=off,bmi1=off,bmi2=off,avx512f=off,avx512vl=off" \
+            "Nehalem"
+          do
+            if cpu_ok "$cand"; then MODEL_REAL="$cand"; break; fi
+            echo "  qemu 不接受 '$cand' —— $("$QEMU" -cpu "$cand" /bin/true 2>&1 | head -1)"
+          done
+          if [ -z "$MODEL_REAL" ]; then
+            echo "::error::qemu 连 Nehalem 都不认，冒烟测试无法执行"
+            exit 1
+          fi
+          if [ "$MODEL_REAL" = "Nehalem" ]; then
+            echo "::warning::只拿到 Nehalem 当门控 —— 它没有 SSE4.2/AES/POPCNT，比 G6405 更严，"
+            echo "::warning::所以这里判失败有可能是误报；但本产物基线是 x86-64，正常不该踩到这些指令。"
           fi
           echo "模型：目标近似='$MODEL_REAL'；严格参考='Nehalem'"
 
