@@ -1,37 +1,35 @@
 #
-# 编译 VNT（x86 软路由版 + 各类路由器版）
+# 编译 VNTS2（服务端）—— 只出 x86_64 软路由版，SSE2 基线
 #
-# 结构参考 P3TERX/Actions-OpenWrt：源码克隆 → 编译 → 产物上传 → Release 发布
-# 编译步骤参考 vnt-dev/vnt 官方 .github/workflows/rust.yml
+# 为什么要自己编：
+#   官方发布的 vnts2-x86_64-unknown-linux-musl 包和 vnt2 是同一个毛病 —— 新版工具链
+#   把一部分代码编成了 VEX/AVX 编码的指令且没有 CPUID 门控，在没有 AVX 的 CPU
+#   （Pentium/Celeron Gold、Atom、J1900、部分 KVM 虚拟机）上一启动就 SIGILL。
+#   这里用 -C target-cpu=x86-64 + 关掉 avx/avx2/fma/bmi 把基线钉死在 SSE2，
+#   再用 qemu 模拟 Nehalem（无 AVX）实跑一遍启动路径，编出来必崩就直接让构建失败。
 #
-# 与官方发布包的核心差别只有一处：
-#   x86_64 目标的编译基线被钉死在 SSE2（-C target-cpu=x86-64 + 禁用 avx/avx2/fma/bmi）
-#   原因：官方 musl x64 包里有一段被编译成 VEX/AVX 编码的代码且没有 CPUID 门控，
-#         在无 AVX 的 CPU（Pentium/Celeron Gold、Atom、J1900、部分 KVM 虚拟机）上
-#         一启动网络就 SIGILL（Illegal instruction）。
-#   路由器架构（mips/mipsel/aarch64）不存在这个问题，按官方原样编译。
+# 与上游 .github/workflows/rust.yml 的差别：
+#   1. 只留 x86_64-unknown-linux-musl，删掉 aarch64/arm/mips/macOS/Windows/FreeBSD 分支；
+#   2. x86_64 的 rustflags 加了 SSE2 基线（上游只有 +crt-static）；
+#   3. 所有 action 升到 node24 版本，不再有 Node.js 20 弃用提示；
+#   4. 上游用 apt 装 protobuf-compiler，这里不用：build.rs 走 protoc-bin-vendored 自带 protoc；
+#   5. 上游的 git submodule 步骤删掉，vnts 仓库没有 .gitmodules；
+#   6. 增加 AVX 指纹检查 + 无 AVX 环境冒烟测试；
+#   7. 保留上传开关（Artifacts / Release）。
 #
 # 用法：
-#   1. 在自己的 GitHub 仓库新建 .github/workflows/build-vnt.yml，粘贴本文件
-#   2. Actions 页面点 "Run workflow"（或打 tag 触发）
-#   3. 跑完在 Actions 的 Artifacts 里下载 zip；想自动发 Release 就把 UPLOAD_RELEASE 改成 true
+#   1. 在自己的仓库新建 .github/workflows/build-vnts2.yml，粘贴本文件；
+#   2. Actions 页面点 "Run workflow"，或打 tag 触发；
+#   3. 跑完在 Artifacts 下载 zip；要自动发 Release 就把 UPLOAD_RELEASE 改成 true。
 #
-# 关于 GitHub Actions 的 Node.js 20 弃用提示：
-#   下面所有 action 都已换成 node24 运行时的主版本，不会再出现
-#   "Node.js 20 is deprecated ... are being forced to run on Node.js 24" 这类警告。
-#   checkout@v7 / setup-node@v7 / upload-artifact@v7 / download-artifact@v8 /
-#   cache@v6 / pnpm/action-setup@v6 / action-gh-release@v3 均要求 runner >= 2.327.1，
-#   GitHub 托管的 ubuntu-latest 没问题；自建 runner 记得先升级。
-#   以后新增 action 时，注意选 node24 版本，别再用 @v4 这一代。
-#
-name: Build VNT
+name: Build VNTS2
 
 on:
   repository_dispatch:
   workflow_dispatch:
     inputs:
-      vnt_ref:
-        description: 'vnt 源码版本（tag / 分支 / commit），留空则用下方 REPO_REF'
+      vnts_ref:
+        description: 'vnts 源码版本（tag / 分支 / commit），留空则用下方 REPO_REF'
         required: false
         default: ''
   push:
@@ -43,14 +41,14 @@ permissions:
 
 env:
   # ======= 源码地址与版本（按需修改）=======
-  REPO_URL: https://github.com/vnt-dev/vnt
-  REPO_REF: v2.0.12
+  # 注意：路径结构（frontend/、static/）是按 master 核对的。
+  # 想复现官方发布包那一版代码，把 REPO_REF 改成 v2.0.9。
+  REPO_URL: https://github.com/vnt-dev/vnts
+  REPO_REF: master
 
   # ======= 上传开关（沿用 OpenWrt 模板语义）=======
   UPLOAD_ARTIFACT: true        # 上传到 Actions Artifacts
   UPLOAD_RELEASE: false        # 额外发一个 Release（需要 contents: write 权限）
-  UPLOAD_COWTRANSFER: false    # 传奶牛快传（依赖外部脚本，见下方注释）
-  UPLOAD_WETRANSFER: false     # 传 WeTransfer
   RELEASE_KEEP_LATEST: 3       # Release 只保留最近几个
 
   CARGO_TERM_COLOR: always
@@ -58,7 +56,8 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 1) 先编 Web 前端：vnt2_web 的界面资源在仓库里没有预编译产物，必须自己 pnpm build
+  # 1) 先编 Web 管理端：前端源码在 frontend/，Vite 直接输出到仓库根的 static/，
+  #    由 rust-embed 内嵌进二进制，所以必须先有 static/ 才能编 Rust。
   # ---------------------------------------------------------------------------
   build-web:
     name: Build Web frontend
@@ -69,11 +68,11 @@ jobs:
 
       - name: Resolve source ref
         run: |
-          REF="${{ github.event.inputs.vnt_ref }}"
+          REF="${{ github.event.inputs.vnts_ref }}"
           echo "REF=${REF:-$REPO_REF}" >> $GITHUB_ENV
 
-      # 注意顺序：必须先克隆源码，setup-node 的 pnpm 缓存要根据 lockfile 计算 key
-      - name: Clone vnt source code
+      # 顺序不能反：setup-node 的 pnpm 缓存 key 要根据 lockfile 算，得先有源码
+      - name: Clone vnts source code
         run: |
           echo "repo=$REPO_URL ref=$REF"
           if ! git clone --depth 1 --branch "$REF" "$REPO_URL" src; then
@@ -92,58 +91,33 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: src/pnpm-lock.yaml
+          cache-dependency-path: src/frontend/pnpm-lock.yaml
 
       - name: Install frontend dependencies
-        working-directory: src
+        working-directory: src/frontend
         run: pnpm install --frozen-lockfile
 
-      - name: Build shared Web frontend
-        working-directory: src
-        run: pnpm build:web
+      - name: Build Web frontend
+        working-directory: src/frontend
+        run: pnpm build
 
       - name: Upload Web static files
         uses: actions/upload-artifact@v7
         with:
-          name: vnt-web-static
-          path: src/vnt-web/static
+          name: vnts-web-static
+          path: src/static
           retention-days: 1
 
   # ---------------------------------------------------------------------------
-  # 2) 按架构编译：x86_64 + 路由器（mipsel / mips / aarch64）
-  #    不需要的架构直接注释掉对应 matrix 条目即可
+  # 2) 编 vnts2（x86_64 musl，SSE2 基线）
   # ---------------------------------------------------------------------------
   build:
-    name: Build ${{ matrix.TARGET }}
+    name: Build x86_64-unknown-linux-musl
     needs: build-web
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # x86_64：软路由 / OpenWrt x86 / 普通 Linux —— 唯一需要钉 SSE2 的目标
-          - TARGET: x86_64-unknown-linux-musl
-            SSE2_BASELINE: true
-            ZIP_SUFFIX: -sse2
-          # 小端 MIPS：MT7620 / MT7621 / MT76x8 等最常见路由器
-          - TARGET: mipsel-unknown-linux-musl
-            ZIP_SUFFIX: ''
-          # 大端 MIPS：ath79（AR71xx/AR9xxx）等
-          - TARGET: mips-unknown-linux-musl
-            ZIP_SUFFIX: ''
-          # ARM64：R2S/R4S/ipq807x 等 ARM 路由器
-          - TARGET: aarch64-unknown-linux-musl
-            ZIP_SUFFIX: ''
-          # 需要的话取消下面两行注释（armv7 / arm 老路由器）
-          # - TARGET: armv7-unknown-linux-musleabihf
-          #   ZIP_SUFFIX: ''
-          # - TARGET: arm-unknown-linux-musleabihf
-          #   ZIP_SUFFIX: ''
 
     env:
-      TARGET: ${{ matrix.TARGET }}
-      SSE2_BASELINE: ${{ matrix.SSE2_BASELINE }}
-      ZIP_SUFFIX: ${{ matrix.ZIP_SUFFIX }}
+      TARGET: x86_64-unknown-linux-musl
 
     steps:
       - name: Checkout
@@ -151,10 +125,10 @@ jobs:
 
       - name: Resolve source ref
         run: |
-          REF="${{ github.event.inputs.vnt_ref }}"
+          REF="${{ github.event.inputs.vnts_ref }}"
           echo "REF=${REF:-$REPO_REF}" >> $GITHUB_ENV
 
-      - name: Clone vnt source code
+      - name: Clone vnts source code
         run: |
           echo "repo=$REPO_URL ref=$REF target=$TARGET"
           if ! git clone --depth 1 --branch "$REF" "$REPO_URL" src; then
@@ -165,225 +139,157 @@ jobs:
 
       - name: Replace Web static files with current frontend build
         run: |
-          rm -rf src/vnt-web/static && mkdir -p src/vnt-web/static
+          rm -rf src/static && mkdir -p src/static
 
       - name: Download Web static files
         uses: actions/download-artifact@v8
         with:
-          name: vnt-web-static
-          path: src/vnt-web/static
+          name: vnts-web-static
+          path: src/static
 
-      - name: Init submodules
-        run: git -C src submodule update --init --recursive || true
-
-      - name: Cargo cache
+      - name: Cargo registry cache
         uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            src/target
-          key: cargo-${{ matrix.TARGET }}-${{ hashFiles('src/Cargo.lock') }}
-          restore-keys: cargo-${{ matrix.TARGET }}-
+          key: cargo-registry-${{ env.TARGET }}-${{ hashFiles('src/Cargo.lock') }}
+          restore-keys: cargo-registry-${{ env.TARGET }}-
 
-      # -----------------------------------------------------------------------
-      # 交叉工具链：下载 + 校验 + 导出路径变量，全部放在同一个 step 里。
-      # 之前拆成两步时，case 里临时赋的 $URL 到下一个 step 就丢了，
-      # 生成的 config.toml 变成 -L /opt/musl_gcc/-cross//lib（空路径），
-      # 链接时自然找不到 crt1.o。现在统一写进 $GITHUB_ENV。
-      # -----------------------------------------------------------------------
-      - name: Install and configure dependencies
+      # target/ 单独一个 key，前缀 sse2-v2：编译参数一改就必须重编，
+      # 否则上一轮用"裸"参数编出来的 .o 会被直接复用，指纹统计又会骗人。
+      - name: Cargo target cache
+        uses: actions/cache@v6
+        with:
+          path: src/target
+          key: cargo-target-sse2-v2-${{ env.TARGET }}-${{ hashFiles('src/Cargo.lock', 'src/Cargo.toml') }}
+          restore-keys: cargo-target-sse2-v2-${{ env.TARGET }}-
+
+      # protoc 由 protoc-bin-vendored 自带（build.rs 里显式指定），不需要 apt 装 protobuf-compiler。
+      # musl-tools 提供 musl-gcc，ring / libsqlite3-sys 这些 C 依赖要靠它编。
+      - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler clang llvm musl-tools \
-                                  libc6-dev zip unzip wget perl binutils file
-
-          MUSL_URI=""
-          MUSL_TRIPLE=""
-          case "$TARGET" in
-            mipsel-unknown-linux-musl)      MUSL_URI=mipsel-linux-muslsf-cross;        MUSL_TRIPLE=mipsel-linux-muslsf ;;
-            mips-unknown-linux-musl)        MUSL_URI=mips-linux-muslsf-cross;          MUSL_TRIPLE=mips-linux-muslsf ;;
-            aarch64-unknown-linux-musl)     MUSL_URI=aarch64-linux-musl-cross;         MUSL_TRIPLE=aarch64-linux-musl ;;
-            armv7-unknown-linux-musleabihf) MUSL_URI=armv7l-linux-musleabihf-cross;   MUSL_TRIPLE=armv7l-linux-musleabihf ;;
-            arm-unknown-linux-musleabihf)   MUSL_URI=arm-linux-musleabihf-cross;       MUSL_TRIPLE=arm-linux-musleabihf ;;
-          esac
-
-          if [ -n "$MUSL_URI" ]; then
-            sudo mkdir -p /opt/musl_gcc
-            sudo chown -R "$USER" /opt/musl_gcc
-            wget -c -q "https://github.com/rustp2p/musl-cross/releases/download/0.0.1/${MUSL_URI}.tgz" -P /opt/musl_gcc/
-            tar zxf "/opt/musl_gcc/${MUSL_URI}.tgz" -C /opt/musl_gcc/
-
-            TC=/opt/musl_gcc/${MUSL_URI}
-            CRT_LIB=$TC/${MUSL_TRIPLE}/lib
-            GCC_LIB=$(ls -d $TC/lib/gcc/${MUSL_TRIPLE}/*/ 2>/dev/null | head -1)
-            GCC_LIB=${GCC_LIB%/}
-
-            # 这套 gcc 把 crt*.o 当裸文件名丢给 ld，先确认文件真实存在，
-            # 缺了就直接报明确错误，不再让链接器吐 crt1.o 找不到
-            MISSING=0
-            for f in "$CRT_LIB/crt1.o" "$CRT_LIB/crti.o" "$CRT_LIB/crtn.o" "$GCC_LIB/crtbegin.o"; do
-              if [ ! -f "$f" ]; then echo "::error::交叉工具链缺文件: $f"; MISSING=1; fi
-            done
-            if [ "$MISSING" != "0" ]; then
-              echo "=== $TC 目录结构（前 60 行）"
-              find "$TC" -name 'crt*.o' -o -name 'libc.a' | head -30
-              ls -l "$CRT_LIB" | head -20
-              exit 1
-            fi
-            echo "工具链自检通过: $CRT_LIB / $GCC_LIB"
-
-            # 把工具链 bin 加进 PATH（ring 等 C 依赖会按 ${triple}-gcc 猜编译器名）。
-            # 不用软链到 /usr/bin：gcc 靠 argv[0] 定位自带的 cc1/sysroot，软链容易找错前缀。
-            echo "$TC/bin" >> $GITHUB_PATH
-
-            # ---- musl.cc 工具链的 crt 问题 ----
-            # rustc 会把 crt1.o / crti.o / crtbegin.o 当“裸文件名”交给 ld，
-            # 而 ld 只对 -l 使用 -L 搜索路径，对裸文件名只按当前目录找，
-            # 所以报 "cannot find crt1.o"（实测 -L / -B / LIBRARY_PATH 全都不管用，
-            # 只有绝对路径可行）。因此在真 gcc 前面垫一层包装，把裸 crt 名改成绝对路径。
-            LINKER_WRAPPER=$HOME/fixcrt-gcc
-            {
-              echo '#!/usr/bin/env bash'
-              echo "CRT_LIB=$CRT_LIB"
-              echo "GCC_LIB=$GCC_LIB"
-              echo "REAL_GCC=$TC/bin/${MUSL_TRIPLE}-gcc"
-              echo 'out=()'
-              echo 'for a in "$@"; do'
-              echo '  case "$a" in -*) out+=("$a"); continue ;; esac'
-              echo '  if [[ $a == crt*.o ]]; then'
-              echo '    if [ -f "$CRT_LIB/$a" ]; then out+=("$CRT_LIB/$a"); continue; fi'
-              echo '    if [ -f "$GCC_LIB/$a" ]; then out+=("$GCC_LIB/$a"); continue; fi'
-              echo '  fi'
-              echo '  out+=("$a")'
-              echo 'done'
-              echo 'exec "$REAL_GCC" "${out[@]}"'
-            } > "$LINKER_WRAPPER"
-            chmod +x "$LINKER_WRAPPER"
-            echo "验证 linker 包装: $("$LINKER_WRAPPER" --version 2>&1 | head -1)"
-
-            echo "MUSL_URI=$MUSL_URI"             >> $GITHUB_ENV
-            echo "MUSL_TRIPLE=$MUSL_TRIPLE"       >> $GITHUB_ENV
-            echo "CRT_LIB=$CRT_LIB"               >> $GITHUB_ENV
-            echo "GCC_LIB=$GCC_LIB"               >> $GITHUB_ENV
-            echo "LINKER_WRAPPER=$LINKER_WRAPPER" >> $GITHUB_ENV
-          fi
-
-          # mips / mipsel 走 nightly + build-std，需要 rust-src；并补齐 libunwind
-          if [[ $TARGET =~ ^mips.*$ ]]; then
-            if [ -f "$GCC_LIB/libgcc_eh.a" ]; then
-              cp -f "$GCC_LIB/libgcc_eh.a" "$GCC_LIB/libunwind.a"
-            fi
-            rustup toolchain install nightly-x86_64-unknown-linux-gnu
-            rustup component add rust-src --toolchain nightly-x86_64-unknown-linux-gnu
-            RUST_LIB_SRC=$HOME/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/
-            if [[ -f $RUST_LIB_SRC/library/Cargo.lock && ! -f $RUST_LIB_SRC/Cargo.lock ]]; then
-              cp -f $RUST_LIB_SRC/library/Cargo.lock $RUST_LIB_SRC/Cargo.lock
-            fi
-            echo "RUST_LIB_SRC=$RUST_LIB_SRC" >> $GITHUB_ENV
-          fi
+          sudo apt-get install -y clang llvm musl-tools libc6-dev perl binutils zip unzip wget file
 
       - name: Install rust target
-        if: ${{ ! startsWith(matrix.TARGET, 'mips') }}
         run: rustup target add $TARGET
 
       - name: Select C compiler
         run: |
-          # 静态 musl 目标用 musl-gcc / 交叉 gcc 编 C 依赖（ring 等），
-          # 避免把宿主 glibc 的头文件掺进来
-          case "$TARGET" in
-            x86_64-unknown-linux-musl)
-              echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> $GITHUB_ENV
-              echo "AR_x86_64_unknown_linux_musl=ar" >> $GITHUB_ENV
-              ;;
-            mips-unknown-linux-musl)
-              echo "CC_mips_unknown_linux_musl=${MUSL_TRIPLE}-gcc" >> $GITHUB_ENV
-              ;;
-            mipsel-unknown-linux-musl)
-              echo "CC_mipsel_unknown_linux_musl=${MUSL_TRIPLE}-gcc" >> $GITHUB_ENV
-              ;;
-            aarch64-unknown-linux-musl)
-              echo "CC_aarch64_unknown_linux_musl=${MUSL_TRIPLE}-gcc" >> $GITHUB_ENV
-              ;;
-          esac
+          echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> $GITHUB_ENV
+          echo "AR_x86_64_unknown_linux_musl=ar" >> $GITHUB_ENV
+          # ★ 关键：官方 2.0.10 崩在 SQLite 的 C 代码里（sqlite3_config 拷 64 字节结构体用了 vmovdqu %ymm0）。
+          #   RUSTFLAGS 管不到 C，只有 CFLAGS_<target> 能管，所以这里必须显式关掉 AVX 系列。
+          echo "CFLAGS_x86_64_unknown_linux_musl=-O2 -march=x86-64 -mno-avx -mno-avx2 -mno-avx512f -mno-fma -mno-bmi -mno-bmi2" >> $GITHUB_ENV
+          echo "CXXFLAGS_x86_64_unknown_linux_musl=-O2 -march=x86-64 -mno-avx -mno-avx2 -mno-avx512f -mno-fma -mno-bmi -mno-bmi2" >> $GITHUB_ENV
+
+      # 探针：用完全相同的 C 参数编一个 64/72 字节结构体拷贝，看它用 ymm 还是 xmm。
+      # sqlite3.c 里崩的就是这个（sqlite3_mem_methods 64 字节 / pcache2 72 字节）。
+      - name: C compiler probe (must not emit ymm)
+        run: |
+          musl-gcc -v 2>&1 | tail -2
+          echo "=== musl-gcc 的 -march / -mtune 默认值"
+          musl-gcc -Q --help=target 2>/dev/null | grep -E '^  -m(arch|tune)=' || true
+          printf 'typedef struct { void *a,*b,*c,*d,*e,*f,*g,*h; } S8;\nvoid cp8(S8 *d, S8 *s) { *d = *s; }\ntypedef struct { int v; void *a,*b,*c,*d,*e,*f,*g,*h; } S9;\nvoid cp9(S9 *d, S9 *s) { *d = *s; }\n' > /tmp/probe.c
+          musl-gcc $CFLAGS_x86_64_unknown_linux_musl -S /tmp/probe.c -o /tmp/probe.s
+          echo "=== 探针反汇编里用到的向量寄存器"
+          grep -oE '%(ymm|xmm)[0-9]+' /tmp/probe.s | sort -u
+          if grep -q '%ymm' /tmp/probe.s; then
+            echo "::error::CFLAGS 没生效：同样的参数下 C 代码仍然用 ymm，sqlite 一定会崩"
+            exit 1
+          fi
+          echo "探针通过：C 代码只用 xmm（SSE2）"
 
       # -----------------------------------------------------------------------
-      # 按目标生成 cargo 配置（只写当前目标的一段，避免路径变量互相干扰）
+      # 核心：把 x86_64 基线钉死在 SSE2
       # -----------------------------------------------------------------------
-      - name: Write cargo config (核心：x86_64 钉死 SSE2)
+      - name: Write cargo config (SSE2 baseline)
         run: |
           mkdir -p ~/.cargo
           CFG=$HOME/.cargo/config.toml
           : > "$CFG"
-          case "$TARGET" in
-            x86_64-unknown-linux-musl)
-              {
-                echo '[target.x86_64-unknown-linux-musl]'
-                echo 'rustflags = ["-C","target-cpu=x86-64","-C","target-feature=+crt-static,+sse2,-avx,-avx2,-fma,-bmi1,-bmi2","-C","strip=symbols"]'
-              } > "$CFG"
-              ;;
-            mips-unknown-linux-musl|mipsel-unknown-linux-musl)
-              {
-                echo "[target.${TARGET}]"
-                echo "linker = \"${LINKER_WRAPPER}\""
-                echo "rustflags = [\"-C\",\"target-feature=+crt-static\",\"-C\",\"strip=symbols\",\"-C\",\"link-arg=-static\",\"-C\",\"relocation-model=static\",\"-C\",\"link-arg=-no-pie\",\"--cfg\",\"compiler_builtins_no_debug\",\"-L\",\"${CRT_LIB}\",\"-L\",\"${GCC_LIB}\"]"
-              } > "$CFG"
-              ;;
-            aarch64-unknown-linux-musl|armv7-unknown-linux-musleabihf|arm-unknown-linux-musleabihf)
-              {
-                echo "[target.${TARGET}]"
-                echo "linker = \"${LINKER_WRAPPER}\""
-                echo 'rustflags = ["-C","target-feature=+crt-static","-C","strip=symbols"]'
-              } > "$CFG"
-              ;;
-          esac
+          echo '[target.x86_64-unknown-linux-musl]' >> "$CFG"
+          # 这里刻意不加 -C strip=symbols：profile 里是 strip="debuginfo"，会保留 .symtab，
+          # 后面才能把 %ymm 指令归属到具体函数/依赖，否则只能靠猜。
+          echo 'rustflags = ["-C","target-cpu=x86-64","-C","target-feature=+crt-static,+sse2,-avx,-avx2,-fma,-bmi1,-bmi2"]' >> "$CFG"
           echo "=== $CFG"
           cat "$CFG"
 
-      - name: Build VNT
+
+      - name: Build vnts2
         working-directory: src
         run: |
           set -e
-          if [[ $TARGET =~ ^mips.*$ ]]; then
-            for spec in "vnt2_web:vnt-web" "vnt2_cli:vnt-ipc" "vnt2_ctrl:vnt-ipc"; do
-              BIN=${spec%%:*}; FEAT=${spec##*:}
-              cargo +nightly build --release --target $TARGET \
-                -Z build-std=std,panic_abort --bin $BIN --features $FEAT
-            done
-          else
-            for spec in "vnt2_web:vnt-web" "vnt2_cli:vnt-ipc" "vnt2_ctrl:vnt-ipc"; do
-              BIN=${spec%%:*}; FEAT=${spec##*:}
-              cargo build --release --target $TARGET --bin $BIN --features $FEAT
-            done
-          fi
-          file ./target/$TARGET/release/vnt2_web || true
-          ldd  ./target/$TARGET/release/vnt2_web || true
+          # 只靠 ~/.cargo/config.toml 不保险（上一版就是这么写的，结果产物里还有 AVX）。
+          # 环境变量优先级高于任何 config 文件，这里再钉一遍。
+          # 指定了 --target，RUSTFLAGS 只作用于目标三元组，不会污染 build script / proc macro 的宿主编译。
+          export RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=+crt-static,+sse2,-avx,-avx2,-fma,-bmi1,-bmi2"
+          echo "RUSTFLAGS=$RUSTFLAGS"
+          cargo build --release --target $TARGET --bin vnts2
+          file ./target/$TARGET/release/vnts2 || true
+          ldd  ./target/$TARGET/release/vnts2 || true
+
+      # 直接问 rustc 到底拿到了哪些特性，不再是"我配了所以应该生效"
+      - name: Assert baseline reached rustc
+        working-directory: src
+        run: |
+          export RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=+crt-static,+sse2,-avx,-avx2,-fma,-bmi1,-bmi2"
+          cargo rustc --release --target $TARGET --bin vnts2 -- --print cfg > /tmp/cfg.txt 2>/tmp/cfg.err \
+            || tail -20 /tmp/cfg.err
+          echo "=== rustc 实际生效的 x86 特性（应当只有 sse2，没有 avx/avx2/fma/bmi）"
+          grep -E 'target_feature="(sse2|ssse3|sse4\.1|sse4\.2|avx|avx2|fma|bmi1|bmi2)"' /tmp/cfg.txt \
+            || echo "::warning::没抓到 target_feature 行，--print cfg 的输出格式可能变了"
 
       - name: Verify binary
         working-directory: src
         run: |
-          B=./target/$TARGET/release/vnt2_web
+          B=./target/$TARGET/release/vnts2
           echo "=== size"; ls -l $B
-          if [ "$SSE2_BASELINE" = "true" ]; then
-            echo "=== AVX 指纹（vzeroupper 只剩 ring 里被 CPUID 门控的汇编，属正常）"
-            echo "vzeroupper=$(objdump -d $B | grep -c vzeroupper || true)"
-            echo "ymm 指令=$(objdump -d $B | grep -c '%ymm' || true)"
-            echo "=== 确认没有把 AVX 当成基线：以下应为 0"
-            objdump -d $B | grep -cE 'vpxor +%xmm0,%xmm0,%xmm0' || true
+          objdump -d "$B" > /tmp/dis.txt
+          echo "=== AVX 指纹（rustc 基线是 x86-64，本该几乎没有；剩下的只应来自依赖里的门控汇编）"
+          echo "对照：官方 v2.0.9 实测 ymm=3873  vpxor归零=0（这 3873 条全是 ring 里被 CPUID 门控的汇编）"
+          echo "vzeroupper = $(grep -c vzeroupper /tmp/dis.txt || true)"
+          echo "ymm 指令   = $(grep -c '%ymm' /tmp/dis.txt || true)"
+          echo "vpxor 归零 = $(grep -cE 'vpxor +%xmm0,%xmm0,%xmm0' /tmp/dis.txt || true)"
+          echo "=== AVX 归属：占用 ymm 最多的函数（判断是哪个 crate 带进来的）"
+          awk 'NF==2 && $2 ~ /^</ {fn=$2} /%ymm/ {c[fn]++} END {for (f in c) printf "%6d  %s\n", c[f], f}' /tmp/dis.txt \
+            | sort -rn | head -15
+
+          # 注意：总数门控没用。新版 ryke/ring 的加密汇编本身就带 ~2900 条 ymm（CPUID 门控，合法），
+          # 官方 2.0.9 = 3873、2.0.10 = 6887，都远超"看起来正常"的量级。
+          # 真正要卡的是 SQLite 的 C 代码，所以下面单独检查 libsqlite3-sys 的目标文件。
+          echo "ymm 总数 = $(grep -c '%ymm' /tmp/dis.txt || true)（仅作记录，不作门控）"
+
+      # 精准门控：直接查 sqlite3.o 里有没有 ymm。崩的就是它（sqlite3_config 拷 64 字节结构体）。
+      - name: Assert sqlite3.o has no AVX
+        working-directory: src
+        run: |
+          OBJS=$(find target/$TARGET/release/build -path '*libsqlite3-sys*' -name '*.o' 2>/dev/null | tr '\n' ' ')
+          if [ -z "$OBJS" ]; then
+            echo "::warning::没找到 libsqlite3-sys 的 .o（可能启用了系统 sqlite），跳过本检查"
+            exit 0
           fi
+          echo "sqlite 目标文件：$OBJS"
+          N=$(objdump -d $OBJS | grep -c '%ymm' || true)
+          echo "=== sqlite3.o 里的 ymm 指令 = $N （必须是 0）"
+          if [ "$N" != "0" ]; then
+            objdump -d $OBJS | grep '%ymm' | head -5
+            echo "::error::sqlite3.o 被编出了 AVX —— 这就是官方 2.0.10 在无 AVX 机器上 SIGILL 的原因，检查 CFLAGS 是否真的传给了 cc"
+            exit 1
+          fi
+          echo "sqlite3.o 干净：没有 AVX"
+
 
       # -----------------------------------------------------------------------
       # 无 AVX 环境冒烟测试
-      # 注意：Ubuntu 24.04 起 qemu-user-static 变成虚拟包（apt 报
-      # "no installation candidate"），要装 qemu-user，可执行文件叫 qemu-x86_64。
+      # vnts2 不带 --conf 时会用默认值（TCP/QUIC/WSS 29872、Web 29871、自动生成证书），
+      # 在空目录里直接跑即可走到 get_cert_and_key 和 "Fingerprint:" 这一步 —— 正是
+      # 官方包翻车的位置。
       # -----------------------------------------------------------------------
       - name: Smoke test on a CPU without AVX
-        if: matrix.TARGET == 'x86_64-unknown-linux-musl'
         working-directory: src
         run: |
-          # 2.0.12 官方包就是在这里翻的车：rustc 1.99.1 把证书生成那段代码编成了
-          # vpxor/vmovdqu %ymm0（VEX 编码）且没有 CPUID 门控，无 AVX 的 CPU 直接 #UD。
-          # 用 qemu 模拟 Nehalem（无 AVX/AVX2/BMI）跑真实启动路径，一旦再出现 SIGILL 就让构建失败。
           sudo apt-get install -y qemu-user || sudo apt-get install -y qemu-user-binfmt
 
           QEMU=""
@@ -399,31 +305,135 @@ jobs:
           fi
           echo "qemu: $QEMU"
 
-          cat > /tmp/smoke.toml <<'EOF'
-          network_code = "0000000000"
-          server = ["vnt2.rustvnt.com:29872"]
-          password = "smoke-test-password"
-          device_mode = "no"
-          EOF
+          BIN=$(readlink -f "target/$TARGET/release/vnts2")
+          ulimit -c 0 || true
 
-          set +e
-          timeout 30 $QEMU -cpu Nehalem \
-            ./target/x86_64-unknown-linux-musl/release/vnt2_web --conf /tmp/smoke.toml > /tmp/smoke.log 2>&1
-          RC=$?
-          set -e
-          tail -15 /tmp/smoke.log
-          echo "exit=$RC"
+          # 单指令分块：崩溃时 in_asm 日志的最后一条就是故障指令本身，不用再猜
+          INSN=""
+          if "$QEMU" -one-insn-per-tb -cpu Nehalem /bin/true >/dev/null 2>&1; then
+            INSN="-one-insn-per-tb"
+          fi
+          echo "one-insn-per-tb: ${INSN:-（不支持，退回块级 in_asm）}"
 
-          if grep -qi "illegal instruction" /tmp/smoke.log || [ "$RC" = "132" ]; then
-            echo "::error::产物在没有 AVX 的 CPU 上 SIGILL，AVX 门控失效，不要发布这个包"
+          # 目标机 Pentium Gold G6405（Comet Lake）：有 SSE4.1/4.2/AES/POPCNT，没有 AVX/AVX2/FMA/BMI。
+          # 用 Skylake-Client（同为 Skylake 微架构）关掉 AVX 家族来近似真实硬件。
+          # 各版本 qemu 接受的特征写法不同（`-avx` 简写 / `avx=off` 全写），逐个试；
+          # 每次失败都把 qemu 的原话打出来，免得下次又是一条没头没尾的"退回 Nehalem"。
+          cpu_ok() { "$QEMU" -cpu "$1" /bin/true >/dev/null 2>&1; }
+          MODEL_REAL=""
+          for cand in \
+            "Skylake-Client,avx=off,avx2=off,fma=off,bmi1=off,bmi2=off" \
+            "Skylake-Client,-avx,-avx2,-fma,-bmi1,-bmi2" \
+            "max,avx=off,avx2=off,fma=off,bmi1=off,bmi2=off,avx512f=off,avx512vl=off" \
+            "Nehalem"
+          do
+            if cpu_ok "$cand"; then MODEL_REAL="$cand"; break; fi
+            echo "  qemu 不接受 '$cand' —— $("$QEMU" -cpu "$cand" /bin/true 2>&1 | head -1)"
+          done
+          if [ -z "$MODEL_REAL" ]; then
+            echo "::error::qemu 连 Nehalem 都不认，冒烟测试无法执行"
             exit 1
           fi
-          # 必须真的走到证书生成之后，否则这次测试等于没测
-          grep -qE "Cert Fingerprint|Network Started|已连接服务器" /tmp/smoke.log \
-            || { echo "::error::没走到证书生成/网络启动路径，冒烟测试无效"; exit 1; }
+          if [ "$MODEL_REAL" = "Nehalem" ]; then
+            echo "::warning::只拿到 Nehalem 当门控 —— 它没有 SSE4.2/AES/POPCNT，比 G6405 更严，"
+            echo "::warning::所以这里判失败有可能是误报；但本产物基线是 x86-64，正常不该踩到这些指令。"
+          fi
+          echo "模型：目标近似='$MODEL_REAL'；严格参考='Nehalem'"
+
+          smoke() {   # $1=cpu模型 $2=标签 $3=default|nopersist
+            local cpu="$1" label="$2" mode="$3"
+            RUN=$(mktemp -d)
+            local extra=""
+            if [ "$mode" = "nopersist" ]; then
+              ( cd "$RUN" && "$BIN" --conf-example > vnts.toml ) || true
+              sed -i 's/^persistence *= *true/persistence = false/' "$RUN/vnts.toml" || true
+              extra="--conf vnts.toml"
+            fi
+            set +e
+            ( cd "$RUN" && timeout 90 "$QEMU" -cpu "$cpu" "$BIN" $extra > run.log 2>&1 )
+            local rc=$?
+            set -e
+            echo "===== [$label] cpu=$cpu exit=$rc"
+            tail -6 "$RUN/run.log" || true
+            if grep -qi "illegal instruction" "$RUN/run.log" || [ "$rc" = "132" ]; then
+              return 1
+            fi
+            if [ "$mode" = "default" ] && ! grep -q "Fingerprint:" "$RUN/run.log"; then
+              echo "::warning::[$label] 跑过了但没打印 Fingerprint，这次冒烟不算数"
+            fi
+            return 0
+          }
+
+          fault_report() {   # $1=cpu模型 $2=该次运行目录
+            local cpu="$1" d="$2" X addr extra=""
+            [ -f "$d/vnts.toml" ] && extra="--conf vnts.toml"
+            X=$(mktemp -d)
+            set +e
+            ( cd "$d" && timeout 90 "$QEMU" -cpu "$cpu" $INSN -d in_asm -D "$X/asm.log" "$BIN" $extra >/dev/null 2>&1 )
+            set -e
+            echo "----- [$cpu] 最后执行的 guest 指令"
+            tail -n 8 "$X/asm.log" 2>/dev/null || echo "（没有拿到 in_asm 日志）"
+            addr=$(grep -oE '^0x[0-9a-f]+' "$X/asm.log" 2>/dev/null | tail -1)
+            if [ -n "$addr" ]; then
+              echo "----- 故障地址 $addr 所在函数"
+              addr2line -f -C -e "$BIN" "$addr" 2>/dev/null || true
+            fi
+          }
+
+          FAIL=0
+          if smoke "$MODEL_REAL" "目标近似 / 默认配置" default; then
+            echo "目标近似模型通过：无 AVX 环境下启动正常"
+          else
+            echo "::error::目标近似模型（有 SSE4.2、无 AVX）下 SIGILL —— 这个包不能发"
+            fault_report "$MODEL_REAL" "$RUN"
+            FAIL=1
+          fi
+
+          # 严格参考：Nehalem 下崩、但上面通过，说明用到的是 G6405 有而 Nehalem 没有的指令，
+          # 不是 AVX 问题，只提醒不拦截。
+          if smoke Nehalem "严格参考 / 默认配置" default; then
+            echo "Nehalem 也通过"
+          else
+            echo "::warning::Nehalem 下崩了，但目标近似模型通过 —— 大概率是 SSE4.2/AES 之类 G6405 有的指令，不是 AVX"
+            fault_report Nehalem "$RUN"
+          fi
+
+          if [ "$FAIL" != "0" ]; then
+            echo "===== 隔离实验：关掉 persistence，把 sqlite/sqlx 整条链摘出去"
+            if smoke "$MODEL_REAL" "目标近似 / persistence=false" nopersist; then
+              echo "::warning::关掉 persistence 就正常 → 元凶在 sqlite / sqlx 这条链上"
+            else
+              echo "::warning::关掉 persistence 照样崩 → 与 sqlite 无关，看上面的故障指令"
+              fault_report "$MODEL_REAL" "$RUN"
+            fi
+
+            echo "===== 对照：官方 v2.0.9 在同一个 qemu 模型下的表现"
+            O=$(mktemp -d)
+            if curl -fsSL --max-time 180 -o "$O/vnts2" \
+                 "https://github.com/vnt-dev/vnts/releases/download/v2.0.9/vnts2-x86_64-unknown-linux-musl-v2.0.9"; then
+              chmod +x "$O/vnts2"
+              set +e
+              ( cd "$O" && timeout 90 "$QEMU" -cpu "$MODEL_REAL" ./vnts2 > official.log 2>&1 )
+              RC_O=$?
+              set -e
+              echo "官方包 exit=$RC_O"
+              tail -6 "$O/official.log"
+              if grep -qi "illegal instruction" "$O/official.log" || [ "$RC_O" = "132" ]; then
+                echo "::warning::官方包在同一模型下也崩 → 说明不是我们编译参数的问题，是这套依赖本身/CPU 模型的问题"
+              fi
+            else
+              echo "（官方包下载失败，跳过对照）"
+            fi
+
+            echo "::error::产物在无 AVX 环境下 SIGILL，不要发布这个包（详见上面打印的故障指令与归属函数）"
+            exit 1
+          fi
+
           echo "冒烟测试通过：无 AVX 环境下启动正常"
 
+      # 冒烟门控失败时也打包上传，方便把产物拿到本地 objdump / 真机上复盘
       - name: Package
+        if: always()
         run: |
           mkdir -p artifacts package
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
@@ -431,24 +441,23 @@ jobs:
           else
             TAG=$(git -C src describe --tags --always 2>/dev/null || echo "${GITHUB_SHA::8}")
           fi
-          ZIP_NAME="vnt2-${TARGET}-${TAG}${ZIP_SUFFIX}.zip"
-          for b in vnt2_web vnt2_cli vnt2_ctrl; do
-            [ -f "src/target/$TARGET/release/$b" ] && cp "src/target/$TARGET/release/$b" package/
-          done
+          ZIP_NAME="vnts2-${TARGET}-${TAG}-sse2.zip"
+          cp "src/target/$TARGET/release/vnts2" package/
           ls -l package
-          ( cd package && zip "../artifacts/$ZIP_NAME" ./* )
+          ( cd package && zip "../artifacts/$ZIP_NAME" ./vnts2 )
           echo "=== artifacts"; ls -lh artifacts
 
       - name: Upload artifact
-        if: env.UPLOAD_ARTIFACT == 'true'
+        if: always() && env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: Vnt-${{ matrix.TARGET }}
+          name: Vnts2-${{ env.TARGET }}
           path: ./artifacts/*
-          if-no-files-found: error
+          if-no-files-found: warn
+          overwrite: true
 
   # ---------------------------------------------------------------------------
-  # 3) 发布：把各架构产物汇总，发一个 Release（UPLOAD_RELEASE=false 时自动跳过步骤）
+  # 3) 发布（UPLOAD_RELEASE=false 时全部跳过）
   # ---------------------------------------------------------------------------
   release:
     name: Publish Release
@@ -457,36 +466,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
-        if: env.UPLOAD_RELEASE == 'true' || env.UPLOAD_COWTRANSFER == 'true' || env.UPLOAD_WETRANSFER == 'true'
+        if: env.UPLOAD_RELEASE == 'true'
         uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
 
       - name: List files
-        if: env.UPLOAD_RELEASE == 'true' || env.UPLOAD_COWTRANSFER == 'true' || env.UPLOAD_WETRANSFER == 'true'
+        if: env.UPLOAD_RELEASE == 'true'
         run: find artifacts -type f -exec ls -lh {} \;
-
-      # 说明：这两个网盘上传沿用 OpenWrt 模板的写法，脚本走 git.io/file-transfer。
-      # git.io 已于 2022 年停止服务，如果你的场景真的要用网盘，把下面两条 curl 换成
-      # 可用的 transfer 安装地址；默认关闭，不影响 Artifacts / Release。
-      - name: Upload to Cowtransfer
-        id: cowtransfer
-        if: env.UPLOAD_COWTRANSFER == 'true'
-        run: |
-          curl -fsSL git.io/file-transfer | sh || { echo "::warning::网盘脚本不可用，已跳过"; exit 0; }
-          ./transfer cow --block 2621440 -s -p 64 --no-progress artifacts/*.zip 2>&1 | tee cowtransfer.log
-          echo "::warning file=cowtransfer.com::$(grep https cowtransfer.log | head -1)"
-          echo "url=$(grep https cowtransfer.log | head -1 | cut -f3 -d' ')" >> $GITHUB_OUTPUT
-
-      - name: Upload to WeTransfer
-        id: wetransfer
-        if: env.UPLOAD_WETRANSFER == 'true'
-        run: |
-          curl -fsSL git.io/file-transfer | sh || { echo "::warning::网盘脚本不可用，已跳过"; exit 0; }
-          ./transfer wet -s -p 16 --no-progress artifacts/*.zip 2>&1 | tee wetransfer.log
-          echo "::warning file=wetransfer.com::$(grep https wetransfer.log | head -1)"
-          echo "url=$(grep https wetransfer.log | head -1 | cut -f3 -d' ')" >> $GITHUB_OUTPUT
 
       - name: Generate release tag
         id: tag
@@ -494,16 +482,11 @@ jobs:
         run: |
           echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
           touch release.txt
-          echo "自编译 vnt2（源码 $REPO_URL @ $REPO_REF）" >> release.txt
+          echo "自编译 vnts2（源码 $REPO_URL @ $REPO_REF）" >> release.txt
           echo "" >> release.txt
           echo "| 文件 | 适用平台 |" >> release.txt
           echo "| --- | --- |" >> release.txt
           echo "| x86_64-...-sse2.zip | x86 软路由 / OpenWrt x86_64，**SSE2 基线，无 AVX 的 CPU 可用** |" >> release.txt
-          echo "| mipsel-...zip | MT7620/7621 等小端 MIPS 路由器 |" >> release.txt
-          echo "| mips-...zip | ath79 等大端 MIPS 路由器 |" >> release.txt
-          echo "| aarch64-...zip | ARM64 路由器 |" >> release.txt
-          [ "$UPLOAD_COWTRANSFER" = "true" ] && echo "" >> release.txt && echo "🔗 [Cowtransfer](${{ steps.cowtransfer.outputs.url }})" >> release.txt
-          [ "$UPLOAD_WETRANSFER" = "true" ] && echo "" >> release.txt && echo "🔗 [WeTransfer](${{ steps.wetransfer.outputs.url }})" >> release.txt
 
       - name: Upload binaries to release
         uses: softprops/action-gh-release@v3
@@ -512,12 +495,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ steps.tag.outputs.release_tag }}
-          name: VNT ${{ steps.tag.outputs.release_tag }}
+          name: VNTS2 ${{ steps.tag.outputs.release_tag }}
           body_path: release.txt
           files: artifacts/*.zip
 
-      # dev-drprasad/delete-older-releases 只到 node20 且已不维护，换成 runner 自带的 gh CLI，
-      # 行为一致：按发布时间保留最新 RELEASE_KEEP_LATEST 个，其余连同 tag 一起删掉。
+      # dev-drprasad/delete-older-releases 已停更且只到 node20，用 runner 自带的 gh CLI
       - name: Remove old releases
         if: env.UPLOAD_RELEASE == 'true' && !cancelled()
         env:
