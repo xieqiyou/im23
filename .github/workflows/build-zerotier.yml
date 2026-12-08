@@ -21,8 +21,18 @@ jobs:
       - name: 下载 OpenWrt 21.02.7 SDK (ramips/mt7621, gcc 8.4.0 + musl 1.1.24)
         run: |
           SDK=openwrt-sdk-21.02.7-ramips-mt7621_gcc-8.4.0_musl.Linux-x86_64
-          curl -fL --retry 3 -o sdk.tar.xz \
-            "https://downloads.openwrt.org/releases/21.02.7/targets/ramips/mt7621/${SDK}.tar.xz"
+          REL=releases/21.02.7/targets/ramips/mt7621
+          for M in https://mirrors.aliyun.com/openwrt https://downloads.openwrt.org; do
+            echo "== 尝试源: $M"
+            if curl -fL --retry 4 --retry-all-errors --retry-delay 3 \
+                 -o sdk.tar.xz "$M/$REL/$SDK.tar.xz" && tar tf sdk.tar.xz >/dev/null 2>&1; then
+              echo "== 下载成功: $M"
+              break
+            fi
+            echo "::warning::$M 不可用，换下一个源"
+            rm -f sdk.tar.xz
+          done
+          [ -s sdk.tar.xz ] || { echo "所有源均失败"; exit 1; }
           tar xf sdk.tar.xz
           ls -d openwrt-sdk-*
 
