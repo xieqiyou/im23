@@ -36,7 +36,7 @@ jobs:
           tar xf sdk.tar.xz
           ls -d openwrt-sdk-*
 
-      - name: 交叉编译静态 zerotier-one
+      - name: 交叉编译 zerotier-one
         env:
           ZT_VER: ${{ github.event.inputs.zt_version }}
         run: |
@@ -47,7 +47,7 @@ jobs:
           export PATH="$TC/bin:$PATH"
           CC=mipsel-openwrt-linux-musl-gcc
           CXX=mipsel-openwrt-linux-musl-g++
-          FLAGS="ZT_STATIC=1 ZT_SSO_SUPPORTED=0 ZT_EMBEDDED=1 ZT_NONFREE=0 OSTYPE=Linux"
+          BASE="ZT_SSO_SUPPORTED=0 ZT_EMBEDDED=1 ZT_NONFREE=0 OSTYPE=Linux"
           ATOMIC="-latomic"
           if [ -z "$(find "$TC" -name 'libatomic.a' -print -quit 2>/dev/null)" ]; then
             ATOMIC=""
@@ -56,22 +56,39 @@ jobs:
           echo "目标版本: $ZT_VER"
           git clone --depth 1 -b "$ZT_VER" https://github.com/zerotier/ZeroTierOne.git zt
           cd zt
-          if ! make one $FLAGS CC="$CC" CXX="$CXX" LDLIBS="$ATOMIC"; then
-            echo "::warning::尝试 1 失败，去掉 -pie 并补 -lstdc++fs 重试"
-            make clean || true
-            sed -i 's/-pie //g' make-linux.mk
-            make one $FLAGS CC="$CC" CXX="$CXX" LDLIBS="$ATOMIC -lstdc++fs"
+          clean() { make clean >/dev/null 2>&1 || true; rm -f zerotier-one; }
+          ok=0
+
+          if [ -n "$(find "$TC" -name 'libgcc_eh.a' -print -quit 2>/dev/null)" ]; then
+            echo "==> 尝试 1：全静态（显式补 libgcc_eh）"
+            if make one $BASE ZT_STATIC=1 CC="$CC" CXX="$CXX" LDLIBS="$ATOMIC -lgcc_eh"; then ok=1; fi
+            [ "$ok" = 1 ] || clean
+          else
+            echo "::warning::工具链无 libgcc_eh.a，全静态无法提供 C++ 异常处理，跳过尝试 1"
           fi
+
+          if [ "$ok" != 1 ]; then
+            echo "==> 尝试 2：静态 libstdc++，musl / libgcc 动态"
+            if make one $BASE CC="$CC" CXX="$CXX" LDFLAGS="-static-libstdc++" LDLIBS="$ATOMIC"; then ok=1; fi
+            [ "$ok" = 1 ] || clean
+          fi
+
+          if [ "$ok" != 1 ]; then
+            echo "==> 尝试 3：全动态"
+            make one $BASE CC="$CC" CXX="$CXX" LDLIBS="$ATOMIC"
+          fi
+
           mipsel-openwrt-linux-musl-strip zerotier-one
 
       - name: 校验产物
         run: |
           cd zt
           file zerotier-one
-          if command -v mipsel-openwrt-linux-musl-readelf >/dev/null 2>&1; then
-            mipsel-openwrt-linux-musl-readelf -h zerotier-one | grep -E "Class|Data|Machine|Type" || true
-            echo "--- 动态依赖条数（应为 0）---"
-            mipsel-openwrt-linux-musl-readelf -d zerotier-one 2>/dev/null | grep -c NEEDED || echo 0
+          RD=mipsel-openwrt-linux-musl-readelf
+          if command -v $RD >/dev/null 2>&1; then
+            $RD -h zerotier-one | grep -E "Class|Data|Machine|Type" || true
+            echo "--- NEEDED 依赖 ---"
+            $RD -d zerotier-one 2>/dev/null | grep NEEDED || echo "无（全静态）"
           fi
           sha256sum zerotier-one | tee sha256.txt
           ls -lh zerotier-one
