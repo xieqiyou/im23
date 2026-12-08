@@ -1,0 +1,75 @@
+name: Build ZeroTier static (mipsel_24kc)
+
+on:
+  workflow_dispatch:
+    inputs:
+      zt_version:
+        description: "ZeroTier 版本（1.16.2 最新 / 1.14.2 / 1.12.2 保底）"
+        required: true
+        default: "1.16.2"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: 准备环境
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential file xz-utils git curl
+
+      - name: 下载 OpenWrt 21.02.7 SDK (ramips/mt7621, gcc 8.4.0 + musl 1.1.24)
+        run: |
+          SDK=openwrt-sdk-21.02.7-ramips-mt7621_gcc-8.4.0_musl.Linux-x86_64
+          curl -fL --retry 3 -o sdk.tar.xz \
+            "https://downloads.openwrt.org/releases/21.02.7/targets/ramips/mt7621/${SDK}.tar.xz"
+          tar xf sdk.tar.xz
+          ls -d openwrt-sdk-*
+
+      - name: 交叉编译静态 zerotier-one
+        env:
+          ZT_VER: ${{ github.event.inputs.zt_version }}
+        run: |
+          set -e
+          ROOT="$PWD/openwrt-sdk-21.02.7-ramips-mt7621_gcc-8.4.0_musl.Linux-x86_64"
+          TC="$ROOT/staging_dir/toolchain-mipsel_24kc_gcc-8.4.0_musl"
+          export STAGING_DIR="$ROOT/staging_dir"
+          export PATH="$TC/bin:$PATH"
+          CC=mipsel-openwrt-linux-musl-gcc
+          CXX=mipsel-openwrt-linux-musl-g++
+          FLAGS="ZT_STATIC=1 ZT_SSO_SUPPORTED=0 ZT_EMBEDDED=1 ZT_NONFREE=0 OSTYPE=Linux"
+          ATOMIC="-latomic"
+          if [ -z "$(find "$TC" -name 'libatomic.a' -print -quit 2>/dev/null)" ]; then
+            ATOMIC=""
+            echo "::warning::工具链里没有 libatomic.a，跳过 -latomic"
+          fi
+          echo "目标版本: $ZT_VER"
+          git clone --depth 1 -b "$ZT_VER" https://github.com/zerotier/ZeroTierOne.git zt
+          cd zt
+          if ! make one $FLAGS CC="$CC" CXX="$CXX" LDLIBS="$ATOMIC"; then
+            echo "::warning::尝试 1 失败，去掉 -pie 并补 -lstdc++fs 重试"
+            make clean || true
+            sed -i 's/-pie //g' make-linux.mk
+            make one $FLAGS CC="$CC" CXX="$CXX" LDLIBS="$ATOMIC -lstdc++fs"
+          fi
+          mipsel-openwrt-linux-musl-strip zerotier-one
+
+      - name: 校验产物
+        run: |
+          cd zt
+          file zerotier-one
+          if command -v mipsel-openwrt-linux-musl-readelf >/dev/null 2>&1; then
+            mipsel-openwrt-linux-musl-readelf -h zerotier-one | grep -E "Class|Data|Machine|Type" || true
+            echo "--- 动态依赖条数（应为 0）---"
+            mipsel-openwrt-linux-musl-readelf -d zerotier-one 2>/dev/null | grep -c NEEDED || echo 0
+          fi
+          sha256sum zerotier-one | tee sha256.txt
+          ls -lh zerotier-one
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zerotier-one-mipsel-static
+          path: |
+            zt/zerotier-one
+            zt/sha256.txt
+          if-no-files-found: error
